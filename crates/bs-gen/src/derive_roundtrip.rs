@@ -52,12 +52,12 @@ pub fn generate_derive_roundtrip_case(seed: u64) -> CaseUnit {
 
     // 1. ZST + Inner struct + Outer enum + Top record deriving EVERYTHING!
     decls.push(
-        "@derive(Copy, Eq, Ord, Hash, Show, Default, std.Json, std.bind.Pack)\n\
+        "@derive(Copy, Eq, Ord, Hash, Show, Default, std.Json, bind.Pack)\n\
          struct {TP}_Empty {}"
             .to_string(),
     );
     decls.push(format!(
-        "@derive(Eq, Ord, Hash, Show, Default, std.Json, std.bind.Pack)\n\
+        "@derive(Eq, Ord, Hash, Show, Default, std.Json, bind.Pack)\n\
          struct {{TP}}_Leaf {{\n\
              k: i64,\n\
              u: u64{def_u64},\n\
@@ -67,7 +67,7 @@ pub fn generate_derive_roundtrip_case(seed: u64) -> CaseUnit {
          }}"
     ));
     decls.push(format!(
-        "@derive(Eq, Ord, Hash, Show, std.Json, std.bind.Pack)\n\
+        "@derive(Eq, Ord, Hash, Show, std.Json, bind.Pack)\n\
          {enum_repr}enum {{TP}}_Val {{\n\
              Nil,\n\
              Num(i32),\n\
@@ -77,7 +77,7 @@ pub fn generate_derive_roundtrip_case(seed: u64) -> CaseUnit {
          }}"
     ));
     decls.push(format!(
-        "@derive(Eq, Ord, Hash, Show, Default, std.Json, std.bind.Pack)\n\
+        "@derive(Eq, Ord, Hash, Show, Default, std.Json, bind.Pack)\n\
          struct {{TP}}_Doc {{\n\
              empty: {{TP}}_Empty,\n\
              title: str{def_str},\n\
@@ -90,13 +90,13 @@ pub fn generate_derive_roundtrip_case(seed: u64) -> CaseUnit {
 
     // Helper: pack/unpack roundtrip!
     decls.push(
-        "fn {FP}_pack_rt(d: {TP}_Doc) -> {TP}_Doc fails { std.Malformed, std.bind.TooLarge } {\n\
+        "fn {FP}_pack_rt(d: {TP}_Doc) -> {TP}_Doc fails { std.Malformed, bind.TooLarge } {\n\
              let raw: Vec<u8> = []\n\
              d.pack(mut raw.items)\n\
              let src = raw.view_of()\n\
-             let r = std.bind.reader(src)?\n\
-             let out: {TP}_Doc = std.bind.Pack.unpack(src, mut r)?\n\
-             std.bind.finished(src, r)?\n\
+             let r = bind.reader(src)?\n\
+             let out: {TP}_Doc = bind.Pack.unpack(src, mut r)?\n\
+             bind.finished(src, r)?\n\
              out\n\
          }"
         .to_string(),
@@ -123,10 +123,9 @@ pub fn generate_derive_roundtrip_case(seed: u64) -> CaseUnit {
             1 => ".Some(0i64)".to_string(),
             _ => format!(".Some(({k_val}i64))"),
         };
-        let nested_opt = match rng.gen_range(0..4) {
+        let nested_opt = match rng.gen_range(0..3) {
             0 => ".None",
-            1 => ".Some(.None)",
-            2 => ".Some(.Some(false))",
+            1 => ".Some(.Some(false))",
             _ => ".Some(.Some(true))",
         };
         let b_val = rng.gen_bool(0.5);

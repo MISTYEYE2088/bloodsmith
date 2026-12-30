@@ -140,6 +140,8 @@ pub enum FindingKind {
     CompilerCrash,
     /// Two backends disagreed on exact value or trap kind (miscompile / prover unsoundness).
     BackendMismatch,
+    /// An internal property/roundtrip/algebraic `assert` failed unanimously across backends.
+    PropertyAssertionFailed,
     /// Compiler emitted invalid LLVM IR rejected by `opt -passes=verify`.
     InvalidLlvmIr,
     /// Unexpected timeout on a guaranteed-terminating generated program.
@@ -666,7 +668,14 @@ pub fn analyze_slot(runs: &[ModeRun], slot: usize) -> Option<(FindingKind, Strin
             }
         }
     }
-    // Priority 4: Any timeout on a terminating program.
+    // Priority 4: Unanimous internal property assertion failure (not the outer `== 0u64` harness).
+    if let Outcome::Failed { detail } = &runs[0].outcomes[slot] {
+        return Some((
+            FindingKind::PropertyAssertionFailed,
+            format!("prop_fail:{}:{}", runs[0].mode.name(), first_line(detail)),
+        ));
+    }
+    // Priority 5: Any timeout on a terminating program.
     for r in runs {
         if matches!(r.outcomes[slot], Outcome::Timeout) {
             return Some((FindingKind::Timeout, format!("timeout:{}", r.mode.name())));
