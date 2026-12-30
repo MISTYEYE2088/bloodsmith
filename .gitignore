@@ -1,0 +1,9 @@
+/target
+/repros
+/out
+/scratch
+/.blood
+*.profraw
+*.profdata
+*.log
+.DS_Store

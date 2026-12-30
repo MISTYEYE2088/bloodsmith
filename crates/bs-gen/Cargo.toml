@@ -1,0 +1,11 @@
+[package]
+name = "bs-gen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bs-ast = { path = "../bs-ast" }
+rand.workspace = true
+rand_chacha.workspace = true
+serde.workspace = true

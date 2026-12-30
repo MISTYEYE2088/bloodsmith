@@ -1,0 +1,10 @@
+[package]
+name = "bs-reduce"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bs-ast = { path = "../bs-ast" }
+bs-exec = { path = "../bs-exec" }
