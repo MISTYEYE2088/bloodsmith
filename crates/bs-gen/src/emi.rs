@@ -115,7 +115,10 @@ fn instrument_block(blk: &mut Block, threaded: &BTreeSet<String>, next_slot: &mu
 
 fn instrument_stmt(st: &mut Stmt, threaded: &BTreeSet<String>, next_slot: &mut usize) {
     match st {
-        Stmt::Let { init, .. } | Stmt::Assign { value: init, .. } | Stmt::Expr(init) => {
+        Stmt::Let { init, .. }
+        | Stmt::LetTuple { init, .. }
+        | Stmt::Assign { value: init, .. }
+        | Stmt::Expr(init) => {
             instrument_expr(init, threaded, next_slot);
         }
         Stmt::If {
@@ -172,7 +175,10 @@ fn instrument_stmt(st: &mut Stmt, threaded: &BTreeSet<String>, next_slot: &mut u
                 instrument_block(&mut a.body, threaded, next_slot);
             }
         }
-        Stmt::Defer { body } | Stmt::Provide { body, .. } => {
+        Stmt::Defer { body }
+        | Stmt::ErrDefer { body }
+        | Stmt::Provide { body, .. }
+        | Stmt::Scope { body, .. } => {
             instrument_block(body, threaded, next_slot);
         }
         Stmt::Return(opt) | Stmt::Break(opt) => {
@@ -254,7 +260,17 @@ fn instrument_expr(e: &mut Expr, threaded: &BTreeSet<String>, next_slot: &mut us
             instrument_expr(then_expr, threaded, next_slot);
             instrument_expr(else_expr, threaded, next_slot);
         }
-        Expr::BlockExpr(blk) => instrument_block(blk, threaded, next_slot),
+        Expr::BlockExpr(blk)
+        | Expr::Fork(blk)
+        | Expr::ScopeExpr { body: blk, .. }
+        | Expr::ProvideExpr { body: blk, .. }
+        | Expr::Closure { body: blk, .. } => instrument_block(blk, threaded, next_slot),
+        Expr::All(xs) => {
+            for x in xs {
+                instrument_expr(x, threaded, next_slot);
+            }
+        }
+        Expr::MovePlace(_) => {}
         Expr::TryCatch {
             try_blk,
             catch_arms,
@@ -450,7 +466,9 @@ fn mutate_stmt(
         Stmt::While { body, .. }
         | Stmt::ForRange { body, .. }
         | Stmt::Loop { body, .. }
-        | Stmt::Defer { body } => {
+        | Stmt::Defer { body }
+        | Stmt::ErrDefer { body }
+        | Stmt::Scope { body, .. } => {
             mutate_block(body, live_ints, hits, next_slot, next_tmp, rng, stats, false);
         }
         Stmt::Provide { body, .. } => {
@@ -461,7 +479,10 @@ fn mutate_stmt(
                 mutate_block(&mut a.body, live_ints, hits, next_slot, next_tmp, rng, stats, false);
             }
         }
-        Stmt::Let { init, .. } | Stmt::Assign { value: init, .. } | Stmt::Expr(init) => {
+        Stmt::Let { init, .. }
+        | Stmt::LetTuple { init, .. }
+        | Stmt::Assign { value: init, .. }
+        | Stmt::Expr(init) => {
             mutate_expr_blocks(init, live_ints, hits, next_slot, next_tmp, rng, stats);
         }
         _ => {}

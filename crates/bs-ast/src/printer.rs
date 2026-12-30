@@ -217,7 +217,12 @@ impl<'a> Printer<'a> {
         let ret_s = if f.ret_ty.is_unit() {
             String::new()
         } else {
-            format!(" -> {}", f.ret_ty.render(self.tt, &self.type_prefix))
+            let orig_s = if f.return_origins.is_empty() {
+                String::new()
+            } else {
+                format!(" from {{ {} }}", f.return_origins.join(", "))
+            };
+            format!(" -> {}{orig_s}", f.ret_ty.render(self.tt, &self.type_prefix))
         };
         let req_s = match &f.requires {
             Some(e) => format!(" requires {}", self.fmt_expr(e)),
@@ -233,7 +238,13 @@ impl<'a> Printer<'a> {
             let ns: Vec<String> = f
                 .needs
                 .iter()
-                .map(|n| format!("{}{n}", self.type_prefix))
+                .map(|n| {
+                    if n.contains('.') {
+                        n.clone()
+                    } else {
+                        format!("{}{n}", self.type_prefix)
+                    }
+                })
                 .collect();
             format!(" needs {{ {} }}", ns.join(", "))
         };
@@ -270,9 +281,17 @@ impl<'a> Printer<'a> {
     fn emit_stmt(&mut self, st: &Stmt) {
         match st {
             Stmt::Let { name, ty, init } => {
-                let ty_s = ty.render(self.tt, &self.type_prefix);
                 let init_s = self.fmt_expr(init);
-                self.line(&format!("let {name}: {ty_s} = {init_s}"));
+                if matches!(ty, crate::types::Ty::Inferred) {
+                    self.line(&format!("let {name} = {init_s}"));
+                } else {
+                    let ty_s = ty.render(self.tt, &self.type_prefix);
+                    self.line(&format!("let {name}: {ty_s} = {init_s}"));
+                }
+            }
+            Stmt::LetTuple { names, init } => {
+                let init_s = self.fmt_expr(init);
+                self.line(&format!("let ({}) = {init_s}", names.join(", ")));
             }
             Stmt::Assign { place, op, value } => {
                 let p = self.fmt_place(place);
@@ -369,8 +388,30 @@ impl<'a> Printer<'a> {
                 self.indent -= 1;
                 self.line("}");
             }
+            Stmt::ErrDefer { body } => {
+                self.line("errdefer {");
+                self.indent += 1;
+                self.emit_block_inner(body);
+                self.indent -= 1;
+                self.line("}");
+            }
             Stmt::Provide { layer, body } => {
-                self.line(&format!("provide {{ {}{layer} }} {{", self.type_prefix));
+                let prov_s = self.fmt_layer_name(layer);
+                self.line(&format!("provide {{ {prov_s} }} {{"));
+                self.indent += 1;
+                self.emit_block_inner(body);
+                self.indent -= 1;
+                self.line("}");
+            }
+            Stmt::Scope {
+                max_concurrency,
+                body,
+            } => {
+                if let Some(mc) = max_concurrency {
+                    self.line(&format!("scope(max_concurrency = {mc}) {{"));
+                } else {
+                    self.line("scope {");
+                }
                 self.indent += 1;
                 self.emit_block_inner(body);
                 self.indent -= 1;
@@ -799,7 +840,83 @@ impl<'a> Printer<'a> {
                     self.fmt_expr(hi)
                 )
             }
+            Expr::MovePlace(p) => format!("move {}", self.fmt_place(p)),
+            Expr::Fork(blk) => self.fmt_block_with_header("fork", blk),
+            Expr::All(exprs) => {
+                let xs: Vec<String> = exprs.iter().map(|e| self.fmt_expr(e)).collect();
+                format!("all {{ {} }}", xs.join(", "))
+            }
+            Expr::ScopeExpr {
+                max_concurrency,
+                body,
+            } => {
+                let hdr = match max_concurrency {
+                    Some(mc) => format!("scope(max_concurrency = {mc})"),
+                    None => "scope".to_string(),
+                };
+                self.fmt_block_with_header(&hdr, body)
+            }
+            Expr::ProvideExpr { layer, body } => {
+                let hdr = format!("provide {{ {} }}", self.fmt_layer_name(layer));
+                self.fmt_block_with_header(&hdr, body)
+            }
+            Expr::Closure { params, body } => {
+                let ps: Vec<String> = params
+                    .iter()
+                    .map(|(m, n)| match m {
+                        ParamMode::Borrow => n.clone(),
+                        ParamMode::Mut => format!("mut {n}"),
+                        ParamMode::Move => format!("move {n}"),
+                    })
+                    .collect();
+                let mut sub = Printer {
+                    tt: self.tt,
+                    type_prefix: self.type_prefix.clone(),
+                    fn_prefix: self.fn_prefix.clone(),
+                    const_prefix: self.const_prefix.clone(),
+                    out: String::new(),
+                    indent: self.indent + 1,
+                };
+                if ps.is_empty() {
+                    sub.out.push_str("{ =>\n");
+                } else {
+                    sub.out.push_str(&format!("{{ {} =>\n", ps.join(", ")));
+                }
+                sub.emit_block_inner(body);
+                for _ in 0..self.indent {
+                    sub.out.push_str("    ");
+                }
+                sub.out.push('}');
+                sub.out
+            }
         }
+    }
+
+    fn fmt_layer_name(&self, layer: &str) -> String {
+        if layer.starts_with("std.") || layer.contains(',') || layer.contains('=') {
+            layer.to_string()
+        } else {
+            format!("{}{layer}", self.type_prefix)
+        }
+    }
+
+    fn fmt_block_with_header(&self, header: &str, blk: &Block) -> String {
+        let mut sub = Printer {
+            tt: self.tt,
+            type_prefix: self.type_prefix.clone(),
+            fn_prefix: self.fn_prefix.clone(),
+            const_prefix: self.const_prefix.clone(),
+            out: String::new(),
+            indent: self.indent + 1,
+        };
+        sub.out.push_str(header);
+        sub.out.push_str(" {\n");
+        sub.emit_block_inner(blk);
+        for _ in 0..self.indent {
+            sub.out.push_str("    ");
+        }
+        sub.out.push('}');
+        sub.out
     }
 }
 
@@ -879,7 +996,18 @@ impl Program {
             let rhs = p.fmt_expr(rt_expr);
             p.line(&format!("assert {lhs} == {rhs}"));
         }
-        p.line(&format!("assert {entry_name}() == 0u64"));
+        if self.compare_pool_in_test {
+            p.line(&format!(
+                "let det_h: u64 = provide {{ std.tasks.Tasks.Deterministic }} {{ {entry_name}() }}"
+            ));
+            p.line(&format!(
+                "let pool_h: u64 = provide {{ std.tasks.PoolTasks }} {{ {entry_name}() }}"
+            ));
+            p.line("assert det_h == pool_h");
+            p.line("assert pool_h == 0u64");
+        } else {
+            p.line(&format!("assert {entry_name}() == 0u64"));
+        }
         p.indent -= 1;
         p.line("}");
         p.out

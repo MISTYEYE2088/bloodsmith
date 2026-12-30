@@ -1,6 +1,7 @@
 //! Scope- and ownership-aware random Blood program generators.
 
 pub mod abi_diff;
+pub mod conc_ast;
 pub mod csmith;
 pub mod csmith_ast;
 pub mod ctx;
@@ -9,6 +10,7 @@ pub mod derive_roundtrip;
 pub mod emi;
 pub mod inc_ast;
 pub mod incremental;
+pub mod own_ast;
 pub mod own_graph;
 pub mod prover;
 pub mod soundness;
@@ -28,13 +30,19 @@ pub enum Campaign {
     AbiDiff,
     /// Campaign D: SIMD (`std.simd.*`), `f16` edge bits, nested `@inline` closures & `?`/`try`/`catch`.
     SimdClosure,
-    /// Campaign E: True Csmith-style recursive random AST expression & control-flow generator.
+    /// Campaign E: True Csmith-style recursive typed-AST generator with SafeMath & const parity.
     Csmith,
     /// Campaign F: Deep folded sub-place ownership & collection (`Map`/`OrderedMap`/`SoA`/`Bytes`) churn.
     OwnGraph,
     /// Campaign G: `@derive(std.Json, bind.Pack, Eq, Ord, Hash, Default, Show)` roundtrip & algebraic laws.
     DeriveRoundtrip,
-    /// Combined mix rotating across all single-file campaigns.
+    /// Campaign H: Typed-AST Blood ownership & borrow-graph synthesizer (Rules 3, 4, 5, 8, 11, 12, 13, 14).
+    OwnAst,
+    /// Campaign I: Typed-AST structured concurrency synthesizer (`Tasks.Deterministic`, VM+native+x64+ASan).
+    ConcAst,
+    /// Campaign J: Native multi-threaded differential concurrency (`Tasks.Deterministic` vs `PoolTasks`).
+    ConcPool,
+    /// Combined mix rotating across all single-file VM-compatible campaigns.
     Mixed,
 }
 
@@ -48,6 +56,9 @@ impl Campaign {
             Self::Csmith => "csmith",
             Self::OwnGraph => "own-graph",
             Self::DeriveRoundtrip => "derive-roundtrip",
+            Self::OwnAst => "own-ast",
+            Self::ConcAst => "conc-ast",
+            Self::ConcPool => "conc-pool",
             Self::Mixed => "mixed",
         }
     }
@@ -63,14 +74,19 @@ pub fn generate_case(campaign: Campaign, seed: u64) -> CaseUnit {
         Campaign::Csmith => csmith_ast::generate_csmith_ast_case(seed),
         Campaign::OwnGraph => own_graph::generate_own_graph_case(seed),
         Campaign::DeriveRoundtrip => derive_roundtrip::generate_derive_roundtrip_case(seed),
-        Campaign::Mixed => match seed % 7 {
+        Campaign::OwnAst => own_ast::generate_own_ast_case(seed),
+        Campaign::ConcAst => conc_ast::generate_conc_ast_case(seed),
+        Campaign::ConcPool => conc_ast::generate_conc_pool_case(seed),
+        Campaign::Mixed => match seed % 9 {
             0 => soundness::generate_soundness_case(seed),
             1 => prover::generate_prover_case(seed),
             2 => abi_diff::generate_abi_diff_case(seed),
             3 => deep_simd_closure::generate_simd_closure_case(seed),
             4 => csmith_ast::generate_csmith_ast_case(seed),
             5 => own_graph::generate_own_graph_case(seed),
-            _ => derive_roundtrip::generate_derive_roundtrip_case(seed),
+            6 => derive_roundtrip::generate_derive_roundtrip_case(seed),
+            7 => own_ast::generate_own_ast_case(seed),
+            _ => conc_ast::generate_conc_ast_case(seed),
         },
     }
 }

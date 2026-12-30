@@ -193,6 +193,7 @@ mod tests {
             attrs: FnAttrs::default(),
             params: vec![],
             ret_ty: Ty::u64(),
+            return_origins: vec![],
             needs: vec![],
             fails: vec![],
             requires: None,
@@ -230,6 +231,7 @@ mod tests {
             functions: vec![entry],
             entry_fn: "case_main".into(),
             const_checks: vec![],
+            compare_pool_in_test: false,
             extra_decls: vec![],
         };
         let standalone = prog.render_standalone();

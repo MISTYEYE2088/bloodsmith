@@ -117,6 +117,7 @@ impl<'a> Synthesizer<'a> {
             functions: self.functions.clone(),
             entry_fn: "case_main".to_string(),
             const_checks: self.const_checks.clone(),
+            compare_pool_in_test: false,
             extra_decls: Vec::new(),
         }
     }
@@ -456,7 +457,7 @@ impl<'a> Synthesizer<'a> {
             Ty::Enum(id) => self.tt.enums.get(*id).map(|e| e.derive_eq).unwrap_or(false),
             Ty::Option(inner) | Ty::Vec(inner) | Ty::Array(inner, _) => self.ty_supports_eq(inner),
             Ty::Tuple(ts) => ts.iter().all(|t| self.ty_supports_eq(t)),
-            Ty::View(_) | Ty::Slice(_) | Ty::Simd(_, _) => false,
+            Ty::View(_) | Ty::Slice(_) | Ty::Box(_) | Ty::Simd(_, _) | Ty::Inferred => false,
         }
     }
 
@@ -638,6 +639,7 @@ impl<'a> Synthesizer<'a> {
             },
             params: params.clone(),
             ret_ty: Ty::u64(),
+            return_origins: vec![],
             needs: vec![],
             fails: vec![],
             requires: None,
@@ -888,6 +890,7 @@ impl<'a> Synthesizer<'a> {
             },
             params,
             ret_ty,
+            return_origins: vec![],
             needs,
             fails,
             requires,
@@ -1125,6 +1128,7 @@ impl<'a> Synthesizer<'a> {
             attrs: FnAttrs::default(),
             params: vec![],
             ret_ty: Ty::u64(),
+            return_origins: vec![],
             needs: vec![],
             fails: vec![],
             requires: None,
@@ -1886,7 +1890,7 @@ impl<'a> Synthesizer<'a> {
                     elems: xs,
                 }
             }
-            Ty::View(_) | Ty::Slice(_) | Ty::Simd(_, _) => {
+            Ty::View(_) | Ty::Slice(_) | Ty::Box(_) | Ty::Simd(_, _) | Ty::Inferred => {
                 self.gen_fresh_owned_expr(ctx, ty, 0)
             }
         }
@@ -1953,7 +1957,7 @@ impl<'a> Synthesizer<'a> {
                         .collect(),
                 }
             }
-            Ty::View(_) | Ty::Slice(_) | Ty::Simd(_, _) => Expr::Lit(Literal::U64(0)),
+            Ty::View(_) | Ty::Slice(_) | Ty::Box(_) | Ty::Simd(_, _) | Ty::Inferred => Expr::Lit(Literal::U64(0)),
         }
     }
 

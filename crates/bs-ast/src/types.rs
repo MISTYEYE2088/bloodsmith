@@ -151,7 +151,10 @@ pub enum Ty {
     Vec(Box<Ty>),
     View(Box<Ty>),
     Slice(Box<Ty>),
+    Box(Box<Ty>),
     Simd(PrimTy, usize),
+    /// Let Blood infer the local binding's type (used for `Task<T, E>`, `Shared`, `Channel`, etc.).
+    Inferred,
 }
 
 impl Ty {
@@ -205,9 +208,9 @@ impl Ty {
     /// True if this type contains any `view T` or `[T]` slice inside it.
     pub fn contains_view(&self, tt: &TypeTable) -> bool {
         match self {
-            Self::Prim(_) | Self::Simd(_, _) => false,
+            Self::Prim(_) | Self::Simd(_, _) | Self::Inferred => false,
             Self::View(_) | Self::Slice(_) => true,
-            Self::Option(inner) | Self::Vec(inner) | Self::Array(inner, _) => {
+            Self::Option(inner) | Self::Vec(inner) | Self::Array(inner, _) | Self::Box(inner) => {
                 inner.contains_view(tt)
             }
             Self::Tuple(elems) => elems.iter().any(|t| t.contains_view(tt)),
@@ -233,7 +236,7 @@ impl Ty {
         match self {
             Self::Prim(p) => p.is_copy(),
             Self::Simd(_, _) => true,
-            Self::Vec(_) => false,
+            Self::Vec(_) | Self::Box(_) | Self::Inferred => false,
             Self::View(_) | Self::Slice(_) => true, // views copy the borrow handle
             Self::Option(inner) => inner.is_copy(tt),
             Self::Array(inner, _) => inner.is_copy(tt),
@@ -277,7 +280,7 @@ impl Ty {
                         .all(|v| v.fields.iter().all(|f| f.ty.is_const_safe(tt)))
                 })
                 .unwrap_or(false),
-            Self::Vec(_) | Self::View(_) | Self::Slice(_) | Self::Simd(_, _) => false,
+            Self::Vec(_) | Self::View(_) | Self::Slice(_) | Self::Box(_) | Self::Simd(_, _) | Self::Inferred => false,
         }
     }
 
@@ -286,7 +289,9 @@ impl Ty {
         match self {
             Self::Prim(p) => p.byte_size(),
             Self::View(_) | Self::Slice(_) => 16,
+            Self::Box(_) => 8,
             Self::Vec(_) => 24,
+            Self::Inferred => 8,
             Self::Simd(p, lanes) => p.byte_size() * lanes,
             Self::Array(inner, len) => inner.approx_bytes(tt).saturating_mul(*len),
             Self::Tuple(elems) => elems.iter().map(|t| t.approx_bytes(tt)).sum(),
@@ -332,7 +337,9 @@ impl Ty {
             Self::Vec(inner) => format!("Vec<{}>", inner.render(tt, type_prefix)),
             Self::View(inner) => format!("view {}", inner.render(tt, type_prefix)),
             Self::Slice(inner) => format!("[{}]", inner.render(tt, type_prefix)),
+            Self::Box(inner) => format!("Box<{}>", inner.render(tt, type_prefix)),
             Self::Simd(p, lanes) => format!("std.simd.Simd<{}, {}>", p.name(), lanes),
+            Self::Inferred => "_".to_string(),
         }
     }
 }
@@ -453,8 +460,8 @@ impl TypeTable {
     /// Collect all user struct & enum IDs referenced by `ty` (for dead-type elimination in reducer).
     pub fn collect_referenced_types(&self, ty: &Ty, structs: &mut BTreeSet<StructId>, enums: &mut BTreeSet<EnumId>) {
         match ty {
-            Ty::Prim(_) | Ty::Simd(_, _) => {}
-            Ty::Option(t) | Ty::Vec(t) | Ty::View(t) | Ty::Slice(t) | Ty::Array(t, _) => {
+            Ty::Prim(_) | Ty::Simd(_, _) | Ty::Inferred => {}
+            Ty::Option(t) | Ty::Vec(t) | Ty::View(t) | Ty::Slice(t) | Ty::Box(t) | Ty::Array(t, _) => {
                 self.collect_referenced_types(t, structs, enums);
             }
             Ty::Tuple(ts) => {

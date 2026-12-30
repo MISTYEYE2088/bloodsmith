@@ -313,7 +313,9 @@ enum BlockPath {
     LoopBody(Box<BlockPath>, usize),
     MatchArm(Box<BlockPath>, usize, usize),
     DeferBody(Box<BlockPath>, usize),
+    ErrDeferBody(Box<BlockPath>, usize),
     ProvideBody(Box<BlockPath>, usize),
+    ScopeBody(Box<BlockPath>, usize),
 }
 
 fn get_block<'a>(prog: &'a Program, path: &BlockPath) -> Option<&'a Block> {
@@ -347,8 +349,16 @@ fn get_block<'a>(prog: &'a Program, path: &BlockPath) -> Option<&'a Block> {
             Stmt::Defer { body } => Some(body),
             _ => None,
         },
+        BlockPath::ErrDeferBody(parent, si) => match get_block(prog, parent)?.stmts.get(*si)? {
+            Stmt::ErrDefer { body } => Some(body),
+            _ => None,
+        },
         BlockPath::ProvideBody(parent, si) => match get_block(prog, parent)?.stmts.get(*si)? {
             Stmt::Provide { body, .. } => Some(body),
+            _ => None,
+        },
+        BlockPath::ScopeBody(parent, si) => match get_block(prog, parent)?.stmts.get(*si)? {
+            Stmt::Scope { body, .. } => Some(body),
             _ => None,
         },
     }
@@ -387,9 +397,21 @@ fn get_block_mut<'a>(prog: &'a mut Program, path: &BlockPath) -> Option<&'a mut 
             Stmt::Defer { body } => Some(body),
             _ => None,
         },
+        BlockPath::ErrDeferBody(parent, si) => {
+            match get_block_mut(prog, parent)?.stmts.get_mut(*si)? {
+                Stmt::ErrDefer { body } => Some(body),
+                _ => None,
+            }
+        }
         BlockPath::ProvideBody(parent, si) => {
             match get_block_mut(prog, parent)?.stmts.get_mut(*si)? {
                 Stmt::Provide { body, .. } => Some(body),
+                _ => None,
+            }
+        }
+        BlockPath::ScopeBody(parent, si) => {
+            match get_block_mut(prog, parent)?.stmts.get_mut(*si)? {
+                Stmt::Scope { body, .. } => Some(body),
                 _ => None,
             }
         }
@@ -442,7 +464,11 @@ fn reduce_block_at<P: FnMut(&Program) -> Result<bool>>(
                 .map(|ai| BlockPath::MatchArm(Box::new(path.clone()), si, ai))
                 .collect(),
             Some(Stmt::Defer { .. }) => vec![BlockPath::DeferBody(Box::new(path.clone()), si)],
+            Some(Stmt::ErrDefer { .. }) => {
+                vec![BlockPath::ErrDeferBody(Box::new(path.clone()), si)]
+            }
             Some(Stmt::Provide { .. }) => vec![BlockPath::ProvideBody(Box::new(path.clone()), si)],
+            Some(Stmt::Scope { .. }) => vec![BlockPath::ScopeBody(Box::new(path.clone()), si)],
             _ => Vec::new(),
         };
         for cp in child_paths {
@@ -489,7 +515,11 @@ fn flatten_block_at<P: FnMut(&Program) -> Result<bool>>(
                     replacements.push(eb.stmts.clone());
                 }
             }
-            Stmt::While { body, .. } | Stmt::Provide { body, .. } | Stmt::Defer { body } => {
+            Stmt::While { body, .. }
+            | Stmt::Provide { body, .. }
+            | Stmt::Defer { body }
+            | Stmt::ErrDefer { body }
+            | Stmt::Scope { body, .. } => {
                 if !contains_break_or_continue(body) {
                     replacements.push(body.stmts.clone());
                 }
@@ -871,6 +901,7 @@ mod tests {
             attrs: FnAttrs::default(),
             params: vec![],
             ret_ty: Ty::u64(),
+            return_origins: vec![],
             needs: vec![],
             fails: vec![],
             requires: None,
@@ -884,6 +915,7 @@ mod tests {
             attrs: FnAttrs::default(),
             params: vec![],
             ret_ty: Ty::u64(),
+            return_origins: vec![],
             needs: vec![],
             fails: vec![],
             requires: None,
@@ -906,6 +938,7 @@ mod tests {
             ],
             entry_fn: "case_main".into(),
             const_checks: vec![],
+            compare_pool_in_test: false,
             extra_decls: vec![],
         };
 

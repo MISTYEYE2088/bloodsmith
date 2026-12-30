@@ -96,7 +96,7 @@ fn walk_block(blk: &Block, cfg_depth: usize, st: &mut AstStats) {
 fn walk_stmt(s: &Stmt, cfg_depth: usize, st: &mut AstStats) {
     st.stmts += 1;
     match s {
-        Stmt::Let { init, .. } => walk_expr(init, 1, st),
+        Stmt::Let { init, .. } | Stmt::LetTuple { init, .. } => walk_expr(init, 1, st),
         Stmt::Assign { value, .. } => walk_expr(value, 1, st),
         Stmt::Expr(e) | Stmt::Fail(e) | Stmt::Assert(e) => walk_expr(e, 1, st),
         Stmt::AssertEq { lhs, rhs } => {
@@ -154,8 +154,23 @@ fn walk_stmt(s: &Stmt, cfg_depth: usize, st: &mut AstStats) {
             st.features.insert("defer".into());
             walk_block(body, cfg_depth + 1, st);
         }
-        Stmt::Provide { body, .. } => {
+        Stmt::ErrDefer { body } => {
+            st.features.insert("errdefer".into());
+            walk_block(body, cfg_depth + 1, st);
+        }
+        Stmt::Provide { layer, body } => {
             st.features.insert("provide".into());
+            if layer.contains("Arena") {
+                st.features.insert("arena".into());
+            }
+            if layer.contains("Tasks") || layer.contains("PoolTasks") {
+                st.features.insert("concurrency".into());
+            }
+            walk_block(body, cfg_depth + 1, st);
+        }
+        Stmt::Scope { body, .. } => {
+            st.features.insert("scope".into());
+            st.features.insert("concurrency".into());
             walk_block(body, cfg_depth + 1, st);
         }
         Stmt::Return(opt) | Stmt::Break(opt) => {
@@ -261,6 +276,37 @@ fn walk_expr(e: &Expr, depth: usize, st: &mut AstStats) {
             walk_expr(base, depth + 1, st);
             walk_expr(lo, depth + 1, st);
             walk_expr(hi, depth + 1, st);
+        }
+        Expr::MovePlace(_) => {
+            st.features.insert("move_place".into());
+        }
+        Expr::Fork(blk) => {
+            st.features.insert("fork".into());
+            st.features.insert("concurrency".into());
+            walk_block(blk, 1, st);
+        }
+        Expr::All(xs) => {
+            st.features.insert("all".into());
+            st.features.insert("concurrency".into());
+            for x in xs {
+                walk_expr(x, depth + 1, st);
+            }
+        }
+        Expr::ScopeExpr { body, .. } => {
+            st.features.insert("scope".into());
+            st.features.insert("concurrency".into());
+            walk_block(body, 1, st);
+        }
+        Expr::ProvideExpr { layer, body } => {
+            st.features.insert("provide".into());
+            if layer.contains("Arena") {
+                st.features.insert("arena".into());
+            }
+            walk_block(body, 1, st);
+        }
+        Expr::Closure { body, .. } => {
+            st.features.insert("closure".into());
+            walk_block(body, 1, st);
         }
     }
 }

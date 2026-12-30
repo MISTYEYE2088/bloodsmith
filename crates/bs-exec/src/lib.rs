@@ -732,6 +732,19 @@ pub fn analyze_slot(runs: &[ModeRun], slot: usize) -> Option<(FindingKind, Strin
         let first = &runs[0].outcomes[slot];
         for other in &runs[1..] {
             let cur = &other.outcomes[slot];
+            // Ignore intentional harness-only engine policy refusals (e.g. VM-only Deterministic fibers
+            // refusing `--engine native` with "use --engine vm", or PoolTasks refusing `--engine vm`).
+            let expected_engine_refusal = |o: &Outcome| match o {
+                Outcome::Refused { reason } => {
+                    reason.contains("use --engine vm")
+                        || reason.contains("requires native")
+                        || reason.contains("refuses it")
+                }
+                _ => false,
+            };
+            if expected_engine_refusal(first) || expected_engine_refusal(cur) {
+                continue;
+            }
             if cur != first {
                 // If scrub/guard/asan returned a DIFFERENT value than vm/llvm, that strongly signals
                 // reading freed 0xDD-scrubbed memory or uninitialized/dangling memory!

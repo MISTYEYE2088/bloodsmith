@@ -1,3 +1,5 @@
+mod io;
+
 use anyhow::{Context, Result};
 use bs_ast::{render_batch, AstStats, CaseUnit, Program};
 use bs_exec::{
@@ -14,14 +16,14 @@ use bs_gen::{
 };
 use bs_reduce::{reduce_case, reduce_inc_scenario, reduce_program_with_oracle};
 use clap::{Parser, Subcommand, ValueEnum};
+use io::{FindingJsonArtifact, RunStore};
 use rayon::prelude::*;
-use serde::Serialize;
-use sha2::{Digest, Sha256};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -33,6 +35,9 @@ enum CliCampaign {
     Csmith,
     OwnGraph,
     DeriveRoundtrip,
+    OwnAst,
+    ConcAst,
+    ConcPool,
     Mixed,
 }
 
@@ -46,8 +51,28 @@ impl From<CliCampaign> for Campaign {
             CliCampaign::Csmith => Campaign::Csmith,
             CliCampaign::OwnGraph => Campaign::OwnGraph,
             CliCampaign::DeriveRoundtrip => Campaign::DeriveRoundtrip,
+            CliCampaign::OwnAst => Campaign::OwnAst,
+            CliCampaign::ConcAst => Campaign::ConcAst,
+            CliCampaign::ConcPool => Campaign::ConcPool,
             CliCampaign::Mixed => Campaign::Mixed,
         }
+    }
+}
+
+fn parse_campaign_name(s: &str) -> Result<Campaign> {
+    match s.trim() {
+        "soundness" => Ok(Campaign::Soundness),
+        "prover" => Ok(Campaign::Prover),
+        "abi-diff" => Ok(Campaign::AbiDiff),
+        "simd-closure" => Ok(Campaign::SimdClosure),
+        "csmith" => Ok(Campaign::Csmith),
+        "own-graph" => Ok(Campaign::OwnGraph),
+        "derive-roundtrip" => Ok(Campaign::DeriveRoundtrip),
+        "own-ast" => Ok(Campaign::OwnAst),
+        "conc-ast" => Ok(Campaign::ConcAst),
+        "conc-pool" => Ok(Campaign::ConcPool),
+        "mixed" => Ok(Campaign::Mixed),
+        other => anyhow::bail!("unknown campaign: '{other}'"),
     }
 }
 
@@ -55,7 +80,7 @@ impl From<CliCampaign> for Campaign {
 #[command(
     name = "bloodsmith",
     version,
-    about = "Csmith-grade typed AST fuzzer, profiled EMI engine, incremental soundness fuzzer, and AST reducer for Blood"
+    about = "Csmith-grade typed AST fuzzer, profiled EMI engine, incremental soundness fuzzer, AST reducer, and marathon runner for Blood"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -94,14 +119,12 @@ enum Command {
         timeout: u64,
         #[arg(long, default_value_t = 2)]
         blood_jobs: usize,
-        /// Fail with non-zero exit code if check acceptance falls below this percentage.
         #[arg(long, default_value_t = 98.0)]
         min_accept_pct: f64,
-        /// Fail with non-zero exit code if non-trap Value completion falls below this percentage.
         #[arg(long, default_value_t = 95.0)]
         min_non_trap_pct: f64,
     },
-    /// Run a batched, multi-core, multi-oracle bug hunting sweep.
+    /// Run a batched, multi-core, multi-oracle bug hunting sweep with per-finding atomic file drops.
     Hunt {
         #[arg(long, value_enum, default_value_t = CliCampaign::Csmith)]
         campaign: CliCampaign,
@@ -125,8 +148,11 @@ enum Command {
         timeout: u64,
         #[arg(long, default_value_t = 2)]
         blood_jobs: usize,
-        #[arg(long, default_value = "./repros")]
+        #[arg(long, default_value = "./run-hunt")]
         out: PathBuf,
+        /// Resume from `<out>/state.json` if present (continues `next_seed` & dedup set).
+        #[arg(long)]
+        resume: bool,
         #[arg(long, default_value_t = 80)]
         max_reduce_calls: usize,
         #[arg(long)]
@@ -154,14 +180,16 @@ enum Command {
         timeout: u64,
         #[arg(long, default_value_t = 2)]
         blood_jobs: usize,
-        #[arg(long, default_value = "./repros-emi")]
+        #[arg(long, default_value = "./run-emi")]
         out: PathBuf,
+        #[arg(long)]
+        resume: bool,
         #[arg(long, default_value_t = 60)]
         max_reduce_calls: usize,
         #[arg(long)]
         no_reduce: bool,
     },
-    /// Run warm-vs-cold 4-file AST incremental compilation soundness fuzzing (both `blood test` & `blood run --dev`).
+    /// Run warm-vs-cold 4-file AST incremental compilation soundness fuzzing.
     HuntInc {
         #[arg(long, default_value = "blood")]
         compiler: PathBuf,
@@ -179,20 +207,78 @@ enum Command {
         workers: usize,
         #[arg(long, default_value = "vm,llvm-dev,x64")]
         modes: String,
-        /// Also compare warm vs cold `blood run --dev incws.main` in addition to `blood test`.
         #[arg(long)]
         check_dev_run: bool,
-        /// Automatically minimize any failing multi-step edit chain to a minimal 2-step repro.
         #[arg(long, default_value_t = true)]
         minimize: bool,
         #[arg(long, default_value_t = 25)]
         timeout: u64,
         #[arg(long, default_value_t = 2)]
         blood_jobs: usize,
-        #[arg(long, default_value = "./repros-inc")]
+        #[arg(long, default_value = "./run-inc")]
         out: PathBuf,
+        #[arg(long)]
+        resume: bool,
     },
-    /// Offline AST-aware reducer for a saved `program.json` repro.
+    /// Unified resumable long-running orchestrator cycling Csmith, OwnAst, ConcAst, ConcPool, EMI, and Incremental fuzzers.
+    Marathon {
+        /// Optional declarative JSON config file overriding defaults (CLI flags still apply if omitted).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long, default_value = "blood")]
+        compiler: PathBuf,
+        #[arg(long)]
+        std_store: Option<PathBuf>,
+        #[arg(long)]
+        blood_cc: Option<PathBuf>,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Stop after this many total seeds (0 = unlimited when `--duration` is set).
+        #[arg(long, default_value_t = 0)]
+        count: u64,
+        /// Stop cleanly after this many wall-clock seconds (0 = unlimited when `--count` is set).
+        #[arg(long, default_value_t = 1800)]
+        duration: u64,
+        /// Comma-separated single-file campaigns rotated per round.
+        #[arg(
+            long,
+            default_value = "csmith,own-ast,abi-diff,prover,simd-closure,own-graph,derive-roundtrip,soundness"
+        )]
+        campaigns: String,
+        #[arg(long, default_value_t = 8)]
+        batch: usize,
+        #[arg(long, default_value_t = 4)]
+        workers: usize,
+        /// Differential modes for VM-compatible campaigns.
+        #[arg(long, default_value = "vm,llvm-dev,llvm-rel,x64")]
+        modes: String,
+        /// Native-only modes for `conc-pool` (`Tasks.Deterministic == PoolTasks`) and sanitizer sweeps.
+        #[arg(long, default_value = "llvm-dev,x64,asan-dev")]
+        native_modes: String,
+        /// Run a Profiled EMI mini-wave every N campaign rounds (0 = disable).
+        #[arg(long, default_value_t = 3)]
+        emi_every: usize,
+        /// Run a 4-file AST incremental mini-wave every N campaign rounds (0 = disable).
+        #[arg(long, default_value_t = 4)]
+        inc_every: usize,
+        /// Run a native multi-threaded `conc-pool` mini-wave every N campaign rounds (0 = disable).
+        #[arg(long, default_value_t = 3)]
+        pool_every: usize,
+        #[arg(long, default_value_t = 20)]
+        timeout: u64,
+        #[arg(long, default_value_t = 2)]
+        blood_jobs: usize,
+        #[arg(long, default_value = "./run-marathon")]
+        out: PathBuf,
+        /// Resume cleanly from `<out>/state.json`.
+        #[arg(long)]
+        resume: bool,
+        #[arg(long, default_value_t = 80)]
+        max_reduce_calls: usize,
+        #[arg(long)]
+        no_reduce: bool,
+    },
+    /// Offline AST-aware reducer for a saved `BUG-*.json` finding or raw `program.json`.
     Reduce {
         #[arg(long)]
         program: PathBuf,
@@ -215,38 +301,28 @@ enum Command {
     },
 }
 
-#[derive(Debug, Default, Serialize)]
-struct HuntSummary {
-    campaign: String,
-    compiler: String,
-    modes: Vec<String>,
-    workers: usize,
-    generated: u64,
-    check_accepted: u64,
-    check_rejected: u64,
-    check_crashed: u64,
-    check_accept_pct: f64,
-    executed_ok: u64,
-    runtime_values: u64,
-    runtime_traps: u64,
-    non_trap_pct: f64,
-    findings_total: u64,
-    findings_unique: u64,
-    elapsed_ms: u128,
-    repros: Vec<SavedFinding>,
-}
-
-#[derive(Debug, Serialize)]
-struct SavedFinding {
-    seed: u64,
-    kind: FindingKind,
-    fingerprint: String,
-    signature: String,
-    tags: Vec<String>,
-    outcomes: HashMap<String, String>,
-    original_lines: usize,
-    reduced_lines: usize,
-    repro_dir: String,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MarathonFileConfig {
+    compiler: Option<PathBuf>,
+    std_store: Option<PathBuf>,
+    blood_cc: Option<PathBuf>,
+    seed: Option<u64>,
+    count: Option<u64>,
+    duration: Option<u64>,
+    campaigns: Option<String>,
+    batch: Option<usize>,
+    workers: Option<usize>,
+    modes: Option<String>,
+    native_modes: Option<String>,
+    emi_every: Option<usize>,
+    inc_every: Option<usize>,
+    pool_every: Option<usize>,
+    timeout: Option<u64>,
+    blood_jobs: Option<usize>,
+    out: Option<PathBuf>,
+    resume: Option<bool>,
+    max_reduce_calls: Option<usize>,
+    no_reduce: Option<bool>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -276,43 +352,6 @@ struct VerifyGenReport {
     passed_gate: bool,
 }
 
-#[derive(Debug, Default, Serialize)]
-struct EmiSummary {
-    compiler: String,
-    modes: Vec<String>,
-    seeds_generated: u64,
-    probes_ok: u64,
-    probes_failed: u64,
-    variants_tested: u64,
-    variants_check_ok: u64,
-    variants_check_rejected: u64,
-    total_dead_branches_found: u64,
-    total_branches_mutated: u64,
-    total_live_stmts_wrapped: u64,
-    mismatches: u64,
-    elapsed_ms: u128,
-    repros: Vec<String>,
-}
-
-#[derive(Debug, Default, Serialize)]
-struct IncSummary {
-    compiler: String,
-    modes: Vec<String>,
-    check_dev_run: bool,
-    generated: u64,
-    steps_compared: u64,
-    verdicts_ok: u64,
-    refused: u64,
-    mismatches: u64,
-    elapsed_ms: u128,
-    repros: Vec<String>,
-}
-
-struct SharedState {
-    seen_sigs: HashSet<String>,
-    summary: HuntSummary,
-}
-
 fn parse_modes(modes: &str) -> Result<Vec<OracleMode>> {
     let parsed: Vec<OracleMode> = modes
         .split(',')
@@ -323,13 +362,6 @@ fn parse_modes(modes: &str) -> Result<Vec<OracleMode>> {
         anyhow::bail!("--modes must list at least one oracle mode");
     }
     Ok(parsed)
-}
-
-fn fingerprint_finding(kind: &FindingKind, sig: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(format!("{kind:?}|{sig}").as_bytes());
-    let digest = hasher.finalize();
-    format!("{:016x}", u64::from_be_bytes(digest[..8].try_into().unwrap()))
 }
 
 fn main() -> Result<()> {
@@ -394,6 +426,7 @@ fn main() -> Result<()> {
             timeout,
             blood_jobs,
             out,
+            resume,
             max_reduce_calls,
             no_reduce,
         } => {
@@ -410,6 +443,7 @@ fn main() -> Result<()> {
                 timeout,
                 blood_jobs,
                 out,
+                resume,
                 max_reduce_calls,
                 no_reduce,
             )?;
@@ -426,6 +460,7 @@ fn main() -> Result<()> {
             timeout,
             blood_jobs,
             out,
+            resume,
             max_reduce_calls,
             no_reduce,
         } => {
@@ -441,6 +476,7 @@ fn main() -> Result<()> {
                 timeout,
                 blood_jobs,
                 out,
+                resume,
                 max_reduce_calls,
                 no_reduce,
             )?;
@@ -459,6 +495,7 @@ fn main() -> Result<()> {
             timeout,
             blood_jobs,
             out,
+            resume,
         } => {
             run_hunt_inc(
                 compiler,
@@ -474,6 +511,79 @@ fn main() -> Result<()> {
                 timeout,
                 blood_jobs,
                 out,
+                resume,
+            )?;
+        }
+        Command::Marathon {
+            config,
+            mut compiler,
+            mut std_store,
+            mut blood_cc,
+            mut seed,
+            mut count,
+            mut duration,
+            mut campaigns,
+            mut batch,
+            mut workers,
+            mut modes,
+            mut native_modes,
+            mut emi_every,
+            mut inc_every,
+            mut pool_every,
+            mut timeout,
+            mut blood_jobs,
+            mut out,
+            mut resume,
+            mut max_reduce_calls,
+            mut no_reduce,
+        } => {
+            if let Some(cfg_path) = config {
+                let raw = fs::read_to_string(&cfg_path)
+                    .with_context(|| format!("read marathon config {}", cfg_path.display()))?;
+                let fc: MarathonFileConfig =
+                    serde_json::from_str(&raw).context("parse marathon config JSON")?;
+                if let Some(v) = fc.compiler { compiler = v; }
+                if fc.std_store.is_some() { std_store = fc.std_store; }
+                if fc.blood_cc.is_some() { blood_cc = fc.blood_cc; }
+                if let Some(v) = fc.seed { seed = v; }
+                if let Some(v) = fc.count { count = v; }
+                if let Some(v) = fc.duration { duration = v; }
+                if let Some(v) = fc.campaigns { campaigns = v; }
+                if let Some(v) = fc.batch { batch = v; }
+                if let Some(v) = fc.workers { workers = v; }
+                if let Some(v) = fc.modes { modes = v; }
+                if let Some(v) = fc.native_modes { native_modes = v; }
+                if let Some(v) = fc.emi_every { emi_every = v; }
+                if let Some(v) = fc.inc_every { inc_every = v; }
+                if let Some(v) = fc.pool_every { pool_every = v; }
+                if let Some(v) = fc.timeout { timeout = v; }
+                if let Some(v) = fc.blood_jobs { blood_jobs = v; }
+                if let Some(v) = fc.out { out = v; }
+                if let Some(v) = fc.resume { resume = v; }
+                if let Some(v) = fc.max_reduce_calls { max_reduce_calls = v; }
+                if let Some(v) = fc.no_reduce { no_reduce = v; }
+            }
+            run_marathon(
+                compiler,
+                std_store,
+                blood_cc,
+                seed,
+                count,
+                duration,
+                &campaigns,
+                batch,
+                workers,
+                &modes,
+                &native_modes,
+                emi_every,
+                inc_every,
+                pool_every,
+                timeout,
+                blood_jobs,
+                out,
+                resume,
+                max_reduce_calls,
+                no_reduce,
             )?;
         }
         Command::Reduce {
@@ -561,6 +671,13 @@ fn run_verify_gen(
         diag_hist: BTreeMap::new(),
     });
 
+    // `conc-pool` uses `PoolTasks`, which requires native execution instead of VM.
+    let probe_mode = if camp == Campaign::ConcPool {
+        OracleMode::LlvmDev
+    } else {
+        OracleMode::Vm
+    };
+
     let seeds: Vec<u64> = (0..count).map(|i| seed.wrapping_add(i)).collect();
     pool.install(|| -> Result<()> {
         seeds.par_iter().try_for_each(|&s| -> Result<()> {
@@ -569,7 +686,7 @@ fn run_verify_gen(
             let loc = src.lines().count() as u64;
             let ast_st: Option<AstStats> = unit.ast_stats();
 
-            let (ck, runs) = runner.evaluate_single(&src, &[OracleMode::Vm])?;
+            let (ck, runs) = runner.evaluate_single(&src, &[probe_mode])?;
 
             let mut g = acc.lock().unwrap();
             g.total_loc += loc;
@@ -711,6 +828,7 @@ fn run_hunt(
     timeout: u64,
     blood_jobs: usize,
     out: PathBuf,
+    resume: bool,
     max_reduce_calls: usize,
     no_reduce: bool,
 ) -> Result<()> {
@@ -726,50 +844,64 @@ fn run_hunt(
     let num_workers = workers.max(1);
     let t0 = Instant::now();
 
-    let shared = Mutex::new(SharedState {
-        seen_sigs: HashSet::new(),
-        summary: HuntSummary {
-            campaign: camp.name().to_string(),
-            compiler: compiler.display().to_string(),
-            modes: parsed_modes.iter().map(|m| m.name().to_string()).collect(),
-            workers: num_workers,
-            generated: count,
-            ..Default::default()
-        },
+    let cfg_json = serde_json::json!({
+        "command": "hunt",
+        "campaign": camp.name(),
+        "compiler": compiler.display().to_string(),
+        "modes": parsed_modes.iter().map(|m| m.name()).collect::<Vec<_>>(),
+        "seed": seed,
+        "count": count,
+        "batch": batch_size,
+        "workers": num_workers,
+        "resume": resume,
     });
-
-    let seeds: Vec<u64> = (0..count).map(|i| seed.wrapping_add(i)).collect();
-    let chunks: Vec<Vec<u64>> = seeds.chunks(batch_size).map(|c| c.to_vec()).collect();
+    let store = Mutex::new(RunStore::open(&out, &compiler, seed, resume, cfg_json)?);
+    let start_seed = store.lock().unwrap().state.next_seed;
+    let seeds: Vec<u64> = (0..count).map(|i| start_seed.wrapping_add(i)).collect();
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(num_workers)
         .build()
         .context("build rayon thread pool")?;
 
-    pool.install(|| -> Result<()> {
-        chunks.par_iter().try_for_each(|chunk| -> Result<()> {
-            let units: Vec<CaseUnit> = chunk.iter().map(|&s| generate_case(camp, s)).collect();
-            process_batch(
-                &runner,
-                &units,
-                &parsed_modes,
-                &out,
-                max_reduce_calls,
-                !no_reduce,
-                &shared,
-            )
-        })
-    })?;
+    // Execute in wave chunks of `batch_size * num_workers` so checkpoints & progress flush steadily!
+    let wave_size = batch_size * num_workers;
+    for wave in seeds.chunks(wave_size) {
+        let chunks: Vec<Vec<u64>> = wave.chunks(batch_size).map(|c| c.to_vec()).collect();
+        pool.install(|| -> Result<()> {
+            chunks.par_iter().try_for_each(|chunk| -> Result<()> {
+                let units: Vec<CaseUnit> = chunk.iter().map(|&s| generate_case(camp, s)).collect();
+                process_batch(
+                    &runner,
+                    camp.name(),
+                    &units,
+                    &parsed_modes,
+                    max_reduce_calls,
+                    !no_reduce,
+                    &store,
+                )
+            })
+        })?;
+        let mut g = store.lock().unwrap();
+        g.state.next_seed = wave.last().copied().unwrap_or(start_seed).wrapping_add(1);
+        g.save_checkpoint(t0.elapsed().as_millis())?;
+        let secs = t0.elapsed().as_secs_f64().max(0.001);
+        eprintln!(
+            "[hunt:{}] seeds={} | {:.1}s ({:.1}/s) | accept={}/{} | hits={}",
+            camp.name(),
+            g.state.total_generated,
+            secs,
+            g.state.total_generated as f64 / secs,
+            g.state.total_accepted,
+            g.state.total_generated,
+            g.state.findings_unique,
+        );
+    }
 
-    let mut guard = shared.lock().unwrap();
-    guard.summary.elapsed_ms = t0.elapsed().as_millis();
-    let denom = count.max(1) as f64;
-    guard.summary.check_accept_pct =
-        ((guard.summary.check_accepted as f64) * 100.0 / denom * 100.0).round() / 100.0;
-    let rt_denom = (guard.summary.runtime_values + guard.summary.runtime_traps).max(1) as f64;
-    guard.summary.non_trap_pct =
-        ((guard.summary.runtime_values as f64) * 100.0 / rt_denom * 100.0).round() / 100.0;
-    guard.summary.repros.sort_by_key(|r| r.seed);
-    println!("{}", serde_json::to_string_pretty(&guard.summary)?);
+    let g = store.lock().unwrap();
+    g.save_checkpoint(t0.elapsed().as_millis())?;
+    let mut final_st = g.state.clone();
+    final_st.elapsed_ms_total += t0.elapsed().as_millis();
+    println!("{}", serde_json::to_string_pretty(&g.build_summary_json(&final_st))?);
     Ok(())
 }
 
@@ -786,6 +918,7 @@ fn run_hunt_emi(
     timeout: u64,
     blood_jobs: usize,
     out: PathBuf,
+    resume: bool,
     max_reduce_calls: usize,
     no_reduce: bool,
 ) -> Result<()> {
@@ -798,44 +931,67 @@ fn run_hunt_emi(
         jobs: blood_jobs,
     });
     let t0 = Instant::now();
+    let cfg_json = serde_json::json!({
+        "command": "hunt-emi",
+        "compiler": compiler.display().to_string(),
+        "modes": parsed_modes.iter().map(|m| m.name()).collect::<Vec<_>>(),
+        "seed": seed,
+        "count": count,
+        "variants": variants,
+        "workers": workers,
+        "resume": resume,
+    });
+    let store = Mutex::new(RunStore::open(&out, &compiler, seed, resume, cfg_json)?);
+    let start_seed = store.lock().unwrap().state.next_seed;
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(workers.max(1))
         .build()?;
+    let seeds: Vec<u64> = (0..count).map(|i| start_seed.wrapping_add(i)).collect();
 
-    let summary = Mutex::new(EmiSummary {
-        compiler: compiler.display().to_string(),
-        modes: parsed_modes.iter().map(|m| m.name().to_string()).collect(),
-        seeds_generated: count,
-        ..Default::default()
-    });
+    run_emi_wave(
+        &runner,
+        &pool,
+        &seeds,
+        variants,
+        &parsed_modes,
+        max_reduce_calls,
+        !no_reduce,
+        &store,
+    )?;
 
-    let seeds: Vec<u64> = (0..count).map(|i| seed.wrapping_add(i)).collect();
+    let mut g = store.lock().unwrap();
+    g.state.next_seed = start_seed.wrapping_add(count);
+    g.save_checkpoint(t0.elapsed().as_millis())?;
+    let mut final_st = g.state.clone();
+    final_st.elapsed_ms_total += t0.elapsed().as_millis();
+    println!("{}", serde_json::to_string_pretty(&g.build_summary_json(&final_st))?);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_emi_wave(
+    runner: &Runner,
+    pool: &rayon::ThreadPool,
+    seeds: &[u64],
+    variants: usize,
+    parsed_modes: &[OracleMode],
+    max_reduce_calls: usize,
+    do_reduce: bool,
+    store: &Mutex<RunStore>,
+) -> Result<()> {
     let cfg = GenConfig::default();
-
     pool.install(|| -> Result<()> {
         seeds.par_iter().try_for_each(|&s| -> Result<()> {
             let orig = generate_csmith_program(s, &cfg);
             let (probe, _slots) = instrument_for_emi_probe(&orig);
             let Some(hits) = runner.run_emi_probe(&probe)? else {
-                summary.lock().unwrap().probes_failed += 1;
                 return Ok(());
             };
-            summary.lock().unwrap().probes_ok += 1;
 
-            // Generate all EMI variants for this seed and pack `[orig, v0, ..., vK]` into ONE
-            // single batched Blood package so compilation is amortized across all variants!
             let mut variant_progs = Vec::with_capacity(variants.max(1));
             for vi in 0..variants.max(1) {
                 let vseed = s.wrapping_mul(1009).wrapping_add(vi as u64 + 1);
-                let (variant, estats) = mutate_emi_variant(&orig, hits, vseed);
-                {
-                    let mut g = summary.lock().unwrap();
-                    g.variants_tested += 1;
-                    g.total_dead_branches_found += estats.dead_branches_found as u64;
-                    g.total_branches_mutated +=
-                        (estats.branches_pruned + estats.branches_augmented) as u64;
-                    g.total_live_stmts_wrapped += estats.live_stmts_wrapped as u64;
-                }
+                let (variant, _estats) = mutate_emi_variant(&orig, hits, vseed);
                 variant_progs.push(variant);
             }
 
@@ -852,59 +1008,73 @@ fn run_hunt_emi(
             Runner::write_package(&workdir, "bsfuzz", &batch_src)?;
 
             let ck = runner.run_check(&workdir, &db, true, runner.config().timeout_sec + 25)?;
+            {
+                let mut g = store.lock().unwrap();
+                let st = &mut g.state;
+                let n = variant_progs.len() as u64;
+                st.total_generated += n;
+                let entry = st.per_campaign.entry("emi".into()).or_default();
+                entry.generated += n;
+                if ck.crashed {
+                    st.total_crashed += 1;
+                    entry.check_crashed += 1;
+                } else if ck.ok {
+                    st.total_accepted += n;
+                    entry.check_accepted += n;
+                } else {
+                    st.total_rejected += n;
+                    entry.check_rejected += n;
+                }
+            }
+
             if ck.crashed {
-                // Fall back to checking each variant individually to pinpoint crasher.
                 for (vi, vp) in variant_progs.iter().enumerate() {
                     let (vck, _) = runner.evaluate_program(vp, &[])?;
                     if vck.crashed {
-                        save_emi_finding(
-                            &runner,
-                            &out,
+                        record_emi_finding(
+                            runner,
                             s,
                             vi,
                             &orig,
                             vp,
                             &Outcome::Missing,
                             &[],
+                            FindingKind::CompilerCrash,
                             "emi_check_crash",
-                            &parsed_modes,
+                            parsed_modes,
                             max_reduce_calls,
-                            !no_reduce,
-                            &summary,
+                            do_reduce,
+                            store,
                         )?;
                     }
                 }
                 return Ok(());
             }
             if !ck.ok {
-                summary.lock().unwrap().variants_check_rejected += variant_progs.len() as u64;
                 return Ok(());
             }
-            summary.lock().unwrap().variants_check_ok += variant_progs.len() as u64;
 
             let mut runs = Vec::with_capacity(parsed_modes.len());
-            for &m in &parsed_modes {
+            for &m in parsed_modes {
                 runs.push(runner.run_mode(&workdir, &db, m, units.len())?);
             }
 
-            // First check slot 0 (`orig`) for cross-backend divergence.
             if let Some((kind, sig)) = analyze_slot(&runs, 0) {
-                let dir = out.join(format!("emi-orig-seed-{s}-{}", sanitize_filename(&sig)));
-                fs::create_dir_all(&dir)?;
-                fs::write(dir.join("orig.blood"), orig.render_standalone())?;
-                fs::write(dir.join("program.json"), serde_json::to_string_pretty(&orig)?)?;
-                fs::write(
-                    dir.join("meta.json"),
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "seed": s,
-                        "kind": kind,
-                        "signature": sig,
-                        "outcomes": summarize_slot_outcomes(&runs, 0),
-                    }))?,
+                record_emi_finding(
+                    runner,
+                    s,
+                    0,
+                    &orig,
+                    &orig,
+                    &runs[0].outcomes[0],
+                    &runs,
+                    kind,
+                    &format!("emi_orig:{sig}"),
+                    parsed_modes,
+                    max_reduce_calls,
+                    do_reduce,
+                    store,
                 )?;
-                let mut g = summary.lock().unwrap();
-                g.mismatches += 1;
-                g.repros.push(dir.display().to_string());
                 return Ok(());
             }
 
@@ -913,106 +1083,116 @@ fn run_hunt_emi(
                 return Ok(());
             }
 
-            // EMI invariant: EVERY backend on EVERY variant slot (1..=K) MUST equal `baseline`!
             for (vi, vp) in variant_progs.iter().enumerate() {
                 let slot = vi + 1;
-                let diverged = runs.iter().find(|r| r.outcomes[slot] != baseline);
-                if let Some(bad_run) = diverged {
-                    // Confirm in isolation before saving!
-                    let (iso_ck, iso_runs) = runner.evaluate_program(vp, &parsed_modes)?;
+                if let Some(bad_run) = runs.iter().find(|r| r.outcomes[slot] != baseline) {
+                    let (iso_ck, iso_runs) = runner.evaluate_program(vp, parsed_modes)?;
                     if iso_ck.ok && iso_runs.iter().any(|r| r.outcomes[0] != baseline) {
                         let sig = format!(
                             "emi_mismatch:{}:{}_vs_{}",
                             bad_run.mode.name(),
-                            baseline.summary(),
-                            bad_run.outcomes[slot].summary()
+                            baseline.tag(),
+                            bad_run.outcomes[slot].tag()
                         );
-                        save_emi_finding(
-                            &runner,
-                            &out,
+                        record_emi_finding(
+                            runner,
                             s,
                             vi,
                             &orig,
                             vp,
                             &baseline,
                             &iso_runs,
+                            FindingKind::BackendMismatch,
                             &sig,
-                            &parsed_modes,
+                            parsed_modes,
                             max_reduce_calls,
-                            !no_reduce,
-                            &summary,
+                            do_reduce,
+                            store,
                         )?;
                     }
+                } else {
+                    let mut g = store.lock().unwrap();
+                    g.state.total_values += 1;
+                    g.state.per_campaign.entry("emi".into()).or_default().runtime_values += 1;
                 }
             }
             Ok(())
         })
-    })?;
-
-    let mut g = summary.lock().unwrap();
-    g.elapsed_ms = t0.elapsed().as_millis();
-    println!("{}", serde_json::to_string_pretty(&*g)?);
-    Ok(())
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn save_emi_finding(
+fn record_emi_finding(
     runner: &Runner,
-    out: &Path,
     seed: u64,
     vi: usize,
     orig: &Program,
     variant: &Program,
     baseline: &Outcome,
     vruns: &[ModeRun],
+    kind: FindingKind,
     sig: &str,
     modes: &[OracleMode],
     max_reduce_calls: usize,
     do_reduce: bool,
-    summary: &Mutex<EmiSummary>,
+    store: &Mutex<RunStore>,
 ) -> Result<()> {
-    let dir = out.join(format!("emi-seed-{seed}-v{vi}-{}", sanitize_filename(sig)));
-    fs::create_dir_all(&dir)?;
-    fs::write(dir.join("orig.blood"), orig.render_standalone())?;
-    fs::write(dir.join("variant.blood"), variant.render_standalone())?;
-    fs::write(
-        dir.join("program.json"),
-        serde_json::to_string_pretty(variant)?,
-    )?;
-    fs::write(
-        dir.join("package.blood"),
-        "Package { name: \"bsfuzz\" }\n",
-    )?;
+    let tags = vec!["emi".to_string(), format!("v{vi}")];
+    let hit = store
+        .lock()
+        .unwrap()
+        .register_hit_fingerprint("emi", &kind, sig, &tags);
+    let Some((bug_id, fp)) = hit else {
+        return Ok(());
+    };
 
-    let mut red_stats = None;
-    if do_reduce && max_reduce_calls > 0 && !vruns.is_empty() {
+    let (final_src, final_prog, orig_lines, red_lines) = if do_reduce && max_reduce_calls > 0 && !vruns.is_empty() {
         let out_red = reduce_program_with_oracle(variant, max_reduce_calls, |cand| {
             let (ck, runs) = runner.evaluate_program(cand, modes)?;
             if !ck.ok {
                 return Ok(false);
             }
-            // Preserve cross-backend mismatch OR divergence from baseline!
             Ok(analyze_slot(&runs, 0).is_some())
         })?;
-        fs::write(dir.join("variant_reduced.blood"), &out_red.source)?;
-        red_stats = Some(out_red.stats);
-    }
+        (
+            out_red.source,
+            out_red.program,
+            out_red.stats.original_lines,
+            out_red.stats.reduced_lines,
+        )
+    } else {
+        let s = variant.render_standalone();
+        let n = s.lines().count();
+        (s, Some(variant.clone()), n, n)
+    };
 
-    fs::write(
-        dir.join("meta.json"),
-        serde_json::to_string_pretty(&serde_json::json!({
-            "seed": seed,
-            "variant_index": vi,
-            "signature": sig,
-            "baseline": baseline,
-            "variant_outcomes": summarize_slot_outcomes(vruns, 0),
-            "reduce_stats": red_stats,
-        }))?,
+    let mut outcomes = if vruns.is_empty() {
+        HashMap::new()
+    } else {
+        summarize_slot_outcomes(vruns, 0)
+    };
+    outcomes.insert("orig_baseline".to_string(), baseline.summary());
+
+    let entry = store.lock().unwrap().drop_blood_finding(
+        &bug_id,
+        &fp,
+        seed,
+        "emi",
+        kind,
+        sig,
+        &tags,
+        &outcomes,
+        &final_src,
+        Some(orig.render_standalone()),
+        final_prog,
+        orig_lines,
+        red_lines,
+        Some(serde_json::json!({ "variant_index": vi })),
     )?;
-    eprintln!("[EMI-FOUND] seed={seed} v={vi} sig={sig} dir={}", dir.display());
-    let mut g = summary.lock().unwrap();
-    g.mismatches += 1;
-    g.repros.push(dir.display().to_string());
+    eprintln!(
+        "[HIT] {} (emi) seed={} v={} lines={}->{} -> {}",
+        entry.bug_id, seed, vi, orig_lines, red_lines, entry.primary_file
+    );
     Ok(())
 }
 
@@ -1031,6 +1211,7 @@ fn run_hunt_inc(
     timeout: u64,
     blood_jobs: usize,
     out: PathBuf,
+    resume: bool,
 ) -> Result<()> {
     let parsed_modes = parse_modes(modes)?;
     let runner = Runner::new(RunnerConfig {
@@ -1041,32 +1222,63 @@ fn run_hunt_inc(
         jobs: blood_jobs,
     });
     let t0 = Instant::now();
+    let cfg_json = serde_json::json!({
+        "command": "hunt-inc",
+        "compiler": compiler.display().to_string(),
+        "modes": parsed_modes.iter().map(|m| m.name()).collect::<Vec<_>>(),
+        "seed": seed,
+        "count": count,
+        "edits": edits,
+        "check_dev_run": check_dev_run,
+        "resume": resume,
+    });
+    let store = Mutex::new(RunStore::open(&out, &compiler, seed, resume, cfg_json)?);
+    let start_seed = store.lock().unwrap().state.next_seed;
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(workers.max(1))
         .build()?;
+    let seeds: Vec<u64> = (0..count).map(|i| start_seed.wrapping_add(i)).collect();
 
-    let summary = Mutex::new(IncSummary {
-        compiler: compiler.display().to_string(),
-        modes: parsed_modes.iter().map(|m| m.name().to_string()).collect(),
+    run_inc_wave(
+        &runner,
+        &pool,
+        &seeds,
+        edits,
+        &parsed_modes,
         check_dev_run,
-        generated: count,
-        ..Default::default()
-    });
+        minimize,
+        &store,
+    )?;
 
-    let seeds: Vec<u64> = (0..count).map(|i| seed.wrapping_add(i)).collect();
+    let mut g = store.lock().unwrap();
+    g.state.next_seed = start_seed.wrapping_add(count);
+    g.save_checkpoint(t0.elapsed().as_millis())?;
+    let mut final_st = g.state.clone();
+    final_st.elapsed_ms_total += t0.elapsed().as_millis();
+    println!("{}", serde_json::to_string_pretty(&g.build_summary_json(&final_st))?);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_inc_wave(
+    runner: &Runner,
+    pool: &rayon::ThreadPool,
+    seeds: &[u64],
+    edits: usize,
+    parsed_modes: &[OracleMode],
+    check_dev_run: bool,
+    minimize: bool,
+    store: &Mutex<RunStore>,
+) -> Result<()> {
     pool.install(|| -> Result<()> {
         seeds.par_iter().try_for_each(|&s| -> Result<()> {
             let scen = generate_inc_ast_scenario(s, edits);
-            // Each mode gets its OWN isolated persistent warm workspace + DB so switching backends
-            // between steps never clobbers or masks mode-specific incremental caches!
             let mut mode_temps = Vec::with_capacity(parsed_modes.len());
-            for _ in &parsed_modes {
+            for _ in parsed_modes {
                 mode_temps.push(TempDir::new()?);
             }
 
             for (si, step) in scen.steps.iter().enumerate() {
-                // Compute ground-truth cold VM oracle once per step (fast ~0.2s); only if a warm
-                // mode disagrees with cold VM do we confirm against cold same-mode!
                 let cold_vm_outcome = if si > 0 {
                     let ctmp = TempDir::new()?;
                     let cws = ctmp.path().join("ws");
@@ -1101,17 +1313,25 @@ fn run_hunt_inc(
 
                     let (ref cold_vm, ref cold_vm_det) = cold_vm_outcome.as_ref().unwrap();
                     {
-                        let mut g = summary.lock().unwrap();
-                        g.steps_compared += 1;
+                        let mut g = store.lock().unwrap();
+                        let st = &mut g.state;
+                        st.total_generated += 1;
+                        let ce = st.per_campaign.entry("inc".into()).or_default();
+                        ce.generated += 1;
                         if matches!(cold_vm, Outcome::Refused { .. } | Outcome::Missing) {
-                            g.refused += 1;
-                        } else if warm_run.outcomes[0] == *cold_vm {
-                            g.verdicts_ok += 1;
+                            st.total_rejected += 1;
+                            ce.check_rejected += 1;
+                        } else {
+                            st.total_accepted += 1;
+                            ce.check_accepted += 1;
+                            if warm_run.outcomes[0] == *cold_vm {
+                                st.total_values += 1;
+                                ce.runtime_values += 1;
+                            }
                         }
                     }
 
                     if warm_run.outcomes[0] != *cold_vm {
-                        // Confirm against fresh cold run of the SAME mode to classify incremental vs cold bug.
                         let ctmp = TempDir::new()?;
                         let cws = ctmp.path().join("ws");
                         let cdb = ctmp.path().join("db");
@@ -1129,31 +1349,55 @@ fn run_hunt_inc(
                                 (cold_vm.clone(), cold_vm_det.clone(), "blood_test_cold_diff")
                             };
 
-                        let min_scen = if minimize && chan == "blood_test_inc" {
-                            reduce_inc_scenario(&runner, &scen, si, mode, false)?
+                        let kind = if warm_run.outcomes[0].is_safety_violation()
+                            || oracle_out.is_safety_violation()
+                        {
+                            FindingKind::SoundnessMemorySafety
                         } else {
-                            scen.clone()
+                            FindingKind::BackendMismatch
                         };
-                        save_inc_repro(
-                            &out,
-                            s,
-                            si,
-                            &step.label,
+                        let sig = format!(
+                            "inc:{chan}:{}:{}:{}_vs_{}",
                             mode.name(),
-                            chan,
-                            &scen,
-                            &min_scen,
-                            &warm_run.outcomes[0],
-                            &oracle_out,
-                            &warm_run.raw_details[0],
-                            &oracle_det,
-                            &summary,
-                        )?;
+                            step.label,
+                            warm_run.outcomes[0].tag(),
+                            oracle_out.tag()
+                        );
+                        let tags = vec![chan.to_string(), mode.name().to_string()];
+                        let hit = store
+                            .lock()
+                            .unwrap()
+                            .register_hit_fingerprint("inc", &kind, &sig, &tags);
+                        if let Some((bug_id, fp)) = hit {
+                            let min_scen = if minimize && chan == "blood_test_inc" {
+                                reduce_inc_scenario(runner, &scen, si, mode, false)?
+                            } else {
+                                scen.clone()
+                            };
+                            let entry = store.lock().unwrap().drop_inc_finding(
+                                &bug_id,
+                                &fp,
+                                s,
+                                si,
+                                &step.label,
+                                mode.name(),
+                                chan,
+                                &scen,
+                                &min_scen,
+                                &warm_run.outcomes[0],
+                                &oracle_out,
+                                &warm_run.raw_details[0],
+                                &oracle_det,
+                            )?;
+                            eprintln!(
+                                "[HIT] {} (inc/{}/{}) seed={} step={} -> {}",
+                                entry.bug_id, chan, mode.name(), s, si, entry.primary_file
+                            );
+                        }
                         found_here = true;
                         break;
                     }
 
-                    // Optional `blood run --dev incws.main` warm-vs-cold oracle!
                     if check_dev_run && matches!(mode, OracleMode::X64 | OracleMode::LlvmDev) {
                         let is_x64 = mode == OracleMode::X64;
                         let warm_bin = runner.run_dev_binary(
@@ -1163,7 +1407,6 @@ fn run_hunt_inc(
                             is_x64,
                             false,
                         )?;
-                        // Expected exit code `(eval_all & 127)` directly from cold VM value!
                         let expected_bin = match cold_vm {
                             Outcome::Value { value } => value
                                 .parse::<u64>()
@@ -1173,34 +1416,50 @@ fn run_hunt_inc(
                                 .unwrap_or_else(|_| Outcome::Missing),
                             _ => Outcome::Missing,
                         };
-                        {
-                            let mut g = summary.lock().unwrap();
-                            g.steps_compared += 1;
-                            if warm_bin == expected_bin {
-                                g.verdicts_ok += 1;
-                            }
-                        }
                         if expected_bin != Outcome::Missing && warm_bin != expected_bin {
-                            let min_scen = if minimize {
-                                reduce_inc_scenario(&runner, &scen, si, mode, true)?
+                            let kind = if warm_bin.is_safety_violation() {
+                                FindingKind::SoundnessMemorySafety
                             } else {
-                                scen.clone()
+                                FindingKind::BackendMismatch
                             };
-                            save_inc_repro(
-                                &out,
-                                s,
-                                si,
-                                &step.label,
+                            let sig = format!(
+                                "inc:blood_run_dev:{}:{}:{}_vs_{}",
                                 mode.name(),
-                                "blood_run_dev",
-                                &scen,
-                                &min_scen,
-                                &warm_bin,
-                                &expected_bin,
-                                "",
-                                "",
-                                &summary,
-                            )?;
+                                step.label,
+                                warm_bin.tag(),
+                                expected_bin.tag()
+                            );
+                            let tags = vec!["blood_run_dev".to_string(), mode.name().to_string()];
+                            let hit = store
+                                .lock()
+                                .unwrap()
+                                .register_hit_fingerprint("inc", &kind, &sig, &tags);
+                            if let Some((bug_id, fp)) = hit {
+                                let min_scen = if minimize {
+                                    reduce_inc_scenario(runner, &scen, si, mode, true)?
+                                } else {
+                                    scen.clone()
+                                };
+                                let entry = store.lock().unwrap().drop_inc_finding(
+                                    &bug_id,
+                                    &fp,
+                                    s,
+                                    si,
+                                    &step.label,
+                                    mode.name(),
+                                    "blood_run_dev",
+                                    &scen,
+                                    &min_scen,
+                                    &warm_bin,
+                                    &expected_bin,
+                                    "",
+                                    "",
+                                )?;
+                                eprintln!(
+                                    "[HIT] {} (inc/run_dev/{}) seed={} step={} -> {}",
+                                    entry.bug_id, mode.name(), s, si, entry.primary_file
+                                );
+                            }
                             found_here = true;
                             break;
                         }
@@ -1212,73 +1471,244 @@ fn run_hunt_inc(
             }
             Ok(())
         })
-    })?;
-
-    let mut g = summary.lock().unwrap();
-    g.elapsed_ms = t0.elapsed().as_millis();
-    println!("{}", serde_json::to_string_pretty(&*g)?);
-    Ok(())
+    })
 }
 
+/// Unified resumable long-running orchestrator rotating all BloodSmith engines.
 #[allow(clippy::too_many_arguments)]
-fn save_inc_repro(
-    out: &Path,
+fn run_marathon(
+    compiler: PathBuf,
+    std_store: Option<PathBuf>,
+    blood_cc: Option<PathBuf>,
     seed: u64,
-    step_idx: usize,
-    step_label: &str,
-    mode_name: &str,
-    channel: &str,
-    full_scen: &bs_ast::MultiFileScenario,
-    min_scen: &bs_ast::MultiFileScenario,
-    warm: &Outcome,
-    cold: &Outcome,
-    warm_detail: &str,
-    cold_detail: &str,
-    summary: &Mutex<IncSummary>,
+    max_count: u64,
+    duration_sec: u64,
+    campaigns_csv: &str,
+    batch: usize,
+    workers: usize,
+    modes: &str,
+    native_modes: &str,
+    emi_every: usize,
+    inc_every: usize,
+    pool_every: usize,
+    timeout: u64,
+    blood_jobs: usize,
+    out: PathBuf,
+    resume: bool,
+    max_reduce_calls: usize,
+    no_reduce: bool,
 ) -> Result<()> {
-    let dir = out.join(format!(
-        "inc-seed-{seed}-step{step_idx}-{}-{channel}-{mode_name}",
-        sanitize_filename(step_label)
-    ));
-    fs::create_dir_all(&dir)?;
-    fs::write(
-        dir.join("scenario_full.json"),
-        serde_json::to_string_pretty(full_scen)?,
-    )?;
-    fs::write(
-        dir.join("scenario_minimized.json"),
-        serde_json::to_string_pretty(min_scen)?,
-    )?;
-    // Materialize minimized step files directly on disk for instant manual reproduction!
-    for (idx, st) in min_scen.steps.iter().enumerate() {
-        let sdir = dir.join(format!("step_{idx}_{}", sanitize_filename(&st.label)));
-        Runner::write_multi_file_package(&sdir, "incws", &st.files)?;
+    let parsed_modes = parse_modes(modes)?;
+    let parsed_native_modes = parse_modes(native_modes)?;
+    let camp_list: Vec<Campaign> = campaigns_csv
+        .split(',')
+        .filter(|s| !s.trim().is_empty())
+        .map(parse_campaign_name)
+        .collect::<Result<Vec<_>>>()?;
+    if camp_list.is_empty() {
+        anyhow::bail!("--campaigns must list at least one campaign");
     }
-    fs::write(
-        dir.join("diff.json"),
-        serde_json::to_string_pretty(&serde_json::json!({
-            "seed": seed,
-            "step_index": step_idx,
-            "step_label": step_label,
-            "channel": channel,
-            "mode": mode_name,
-            "minimized_steps": min_scen.steps.len(),
-            "warm": warm,
-            "cold": cold,
-            "warm_detail": warm_detail,
-            "cold_detail": cold_detail,
-        }))?,
-    )?;
-    eprintln!(
-        "[INC-MISMATCH] seed={seed} step={step_idx} ({step_label}) {channel}/{mode_name} steps={}->{} warm={} vs cold={}",
-        full_scen.steps.len(),
-        min_scen.steps.len(),
-        warm.summary(),
-        cold.summary()
-    );
-    let mut g = summary.lock().unwrap();
-    g.mismatches += 1;
-    g.repros.push(dir.display().to_string());
+
+    let runner = Runner::new(RunnerConfig {
+        compiler: compiler.clone(),
+        std_store,
+        blood_cc,
+        timeout_sec: timeout,
+        jobs: blood_jobs,
+    });
+    let batch_size = batch.max(1);
+    let num_workers = workers.max(1);
+    let t0 = Instant::now();
+    let deadline = if duration_sec > 0 {
+        Some(t0 + Duration::from_secs(duration_sec))
+    } else {
+        None
+    };
+
+    let cfg_json = serde_json::json!({
+        "command": "marathon",
+        "compiler": compiler.display().to_string(),
+        "campaigns": camp_list.iter().map(|c| c.name()).collect::<Vec<_>>(),
+        "modes": parsed_modes.iter().map(|m| m.name()).collect::<Vec<_>>(),
+        "native_modes": parsed_native_modes.iter().map(|m| m.name()).collect::<Vec<_>>(),
+        "seed": seed,
+        "max_count": max_count,
+        "duration_sec": duration_sec,
+        "batch": batch_size,
+        "workers": num_workers,
+        "emi_every": emi_every,
+        "inc_every": inc_every,
+        "pool_every": pool_every,
+        "resume": resume,
+    });
+    let store = Mutex::new(RunStore::open(&out, &compiler, seed, resume, cfg_json)?);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(num_workers)
+        .build()
+        .context("build rayon thread pool")?;
+
+    let mut round: usize = 0;
+    let mut seeds_this_session: u64 = 0;
+    let wave_seeds = (batch_size * num_workers) as u64;
+
+    loop {
+        if let Some(dl) = deadline {
+            if Instant::now() >= dl {
+                break;
+            }
+        }
+        if max_count > 0 && seeds_this_session >= max_count {
+            break;
+        }
+
+        let camp = camp_list[round % camp_list.len()];
+        let cur_seed = store.lock().unwrap().state.next_seed;
+        let rem = if max_count > 0 {
+            (max_count - seeds_this_session).min(wave_seeds)
+        } else {
+            wave_seeds
+        };
+        if rem == 0 {
+            break;
+        }
+
+        // 1. Primary single-file campaign wave (batched across workers)
+        let wave: Vec<u64> = (0..rem).map(|i| cur_seed.wrapping_add(i)).collect();
+        let chunks: Vec<Vec<u64>> = wave.chunks(batch_size).map(|c| c.to_vec()).collect();
+        let wave_modes = if camp == Campaign::ConcPool {
+            &parsed_native_modes
+        } else {
+            &parsed_modes
+        };
+        pool.install(|| -> Result<()> {
+            chunks.par_iter().try_for_each(|chunk| -> Result<()> {
+                let units: Vec<CaseUnit> = chunk.iter().map(|&s| generate_case(camp, s)).collect();
+                process_batch(
+                    &runner,
+                    camp.name(),
+                    &units,
+                    wave_modes,
+                    max_reduce_calls,
+                    !no_reduce,
+                    &store,
+                )
+            })
+        })?;
+        seeds_this_session += rem;
+        let mut next_s = cur_seed.wrapping_add(rem);
+
+        // 2. Periodic native `conc-pool` (`Tasks.Deterministic == PoolTasks`) mini-wave
+        if pool_every > 0
+            && (round + 1).is_multiple_of(pool_every)
+            && deadline.is_none_or(|dl| Instant::now() < dl)
+        {
+            let p_count = (num_workers * 2) as u64;
+            let p_seeds: Vec<u64> = (0..p_count).map(|i| next_s.wrapping_add(i)).collect();
+            let p_chunks: Vec<Vec<u64>> = p_seeds.chunks(2).map(|c| c.to_vec()).collect();
+            pool.install(|| -> Result<()> {
+                p_chunks.par_iter().try_for_each(|chunk| -> Result<()> {
+                    let units: Vec<CaseUnit> = chunk
+                        .iter()
+                        .map(|&s| generate_case(Campaign::ConcPool, s))
+                        .collect();
+                    process_batch(
+                        &runner,
+                        "conc-pool",
+                        &units,
+                        &parsed_native_modes,
+                        max_reduce_calls,
+                        !no_reduce,
+                        &store,
+                    )
+                })
+            })?;
+            next_s = next_s.wrapping_add(p_count);
+            seeds_this_session += p_count;
+        }
+
+        // 3. Periodic Profiled EMI mini-wave
+        if emi_every > 0
+            && (round + 1).is_multiple_of(emi_every)
+            && deadline.is_none_or(|dl| Instant::now() < dl)
+        {
+            let e_count = num_workers as u64;
+            let e_seeds: Vec<u64> = (0..e_count).map(|i| next_s.wrapping_add(i)).collect();
+            run_emi_wave(
+                &runner,
+                &pool,
+                &e_seeds,
+                2,
+                &parsed_modes,
+                max_reduce_calls,
+                !no_reduce,
+                &store,
+            )?;
+            next_s = next_s.wrapping_add(e_count);
+            seeds_this_session += e_count;
+        }
+
+        // 4. Periodic 4-file AST Incremental mini-wave
+        if inc_every > 0
+            && (round + 1).is_multiple_of(inc_every)
+            && deadline.is_none_or(|dl| Instant::now() < dl)
+        {
+            let i_count = (num_workers / 2).max(2) as u64;
+            let i_seeds: Vec<u64> = (0..i_count).map(|i| next_s.wrapping_add(i)).collect();
+            let inc_modes: Vec<OracleMode> = parsed_modes
+                .iter()
+                .copied()
+                .filter(|m| matches!(m, OracleMode::Vm | OracleMode::LlvmDev | OracleMode::X64))
+                .collect();
+            let inc_modes = if inc_modes.is_empty() {
+                vec![OracleMode::Vm, OracleMode::LlvmDev, OracleMode::X64]
+            } else {
+                inc_modes
+            };
+            run_inc_wave(&runner, &pool, &i_seeds, 4, &inc_modes, false, true, &store)?;
+            next_s = next_s.wrapping_add(i_count);
+            seeds_this_session += i_count;
+        }
+
+        round += 1;
+        {
+            let mut g = store.lock().unwrap();
+            g.state.next_seed = next_s;
+            g.save_checkpoint(t0.elapsed().as_millis())?;
+            let secs = t0.elapsed().as_secs_f64().max(0.001);
+            let acc_pct = (g.state.total_accepted as f64) * 100.0
+                / (g.state.total_generated.max(1) as f64);
+            let _ = g.append_event(&serde_json::json!({
+                "event": "round",
+                "round": round,
+                "campaign": camp.name(),
+                "next_seed": next_s,
+                "total_generated": g.state.total_generated,
+                "accept_pct": (acc_pct * 100.0).round() / 100.0,
+                "findings_unique": g.state.findings_unique,
+                "elapsed_sec": (secs * 10.0).round() / 10.0,
+            }));
+            eprintln!(
+                "[marathon r={round} camp={}] total={} ({:.1}/s) | accept={:.1}% | hits={} | next_seed={next_s}",
+                camp.name(),
+                g.state.total_generated,
+                seeds_this_session as f64 / secs,
+                acc_pct,
+                g.state.findings_unique,
+            );
+        }
+    }
+
+    let g = store.lock().unwrap();
+    g.save_checkpoint(t0.elapsed().as_millis())?;
+    let mut final_st = g.state.clone();
+    final_st.elapsed_ms_total += t0.elapsed().as_millis();
+    let _ = g.append_event(&serde_json::json!({
+        "event": "finished",
+        "rounds": round,
+        "findings_unique": final_st.findings_unique,
+        "total_generated": final_st.total_generated,
+    }));
+    println!("{}", serde_json::to_string_pretty(&g.build_summary_json(&final_st))?);
     Ok(())
 }
 
@@ -1304,9 +1734,16 @@ fn run_offline_reduce(
     });
     let raw = fs::read_to_string(&program_path)
         .with_context(|| format!("read {}", program_path.display()))?;
-    let prog: Program = serde_json::from_str(&raw).context("parse program.json")?;
+    // Accept EITHER a `BUG-*.json` FindingJsonArtifact OR a raw `Program` JSON!
+    let prog: Program = if let Ok(art) = serde_json::from_str::<FindingJsonArtifact>(&raw) {
+        art.program
+            .context("finding JSON does not contain a typed `program` AST")?
+    } else {
+        serde_json::from_str(&raw).context("parse program JSON")?
+    };
+
     let (ck, runs) = runner.evaluate_program(&prog, &parsed_modes)?;
-    let target = if ck.crashed {
+    let (target_kind, target_sig) = if ck.crashed {
         (FindingKind::CompilerCrash, "check_crash".to_string())
     } else if !ck.ok {
         anyhow::bail!("program does not pass blood check and did not crash");
@@ -1315,7 +1752,6 @@ fn run_offline_reduce(
     } else {
         anyhow::bail!("program did not trigger any finding across modes={modes}");
     };
-    let (target_kind, target_sig) = target;
     let unit = CaseUnit::from_program(prog);
     let red = reduce_case(&runner, &unit, &parsed_modes, &target_kind, &target_sig, max_calls)?;
     fs::create_dir_all(&out_dir)?;
@@ -1330,12 +1766,12 @@ fn run_offline_reduce(
 
 fn process_batch(
     runner: &Runner,
+    camp_name: &str,
     units: &[CaseUnit],
     modes: &[OracleMode],
-    out_dir: &Path,
     max_reduce_calls: usize,
     do_reduce: bool,
-    shared: &Mutex<SharedState>,
+    store: &Mutex<RunStore>,
 ) -> Result<()> {
     if units.is_empty() {
         return Ok(());
@@ -1349,7 +1785,14 @@ fn process_batch(
     let check = runner.run_check(&workdir, &db, true, runner.config().timeout_sec + 20)?;
     if check.crashed {
         if units.len() == 1 {
-            shared.lock().unwrap().summary.check_crashed += 1;
+            {
+                let mut g = store.lock().unwrap();
+                g.state.total_generated += 1;
+                g.state.total_crashed += 1;
+                let ce = g.state.per_campaign.entry(camp_name.into()).or_default();
+                ce.generated += 1;
+                ce.check_crashed += 1;
+            }
             let sig = format!(
                 "check_crash:{}",
                 check.diagnostics.first().cloned().unwrap_or_default()
@@ -1361,28 +1804,40 @@ fn process_batch(
                 FindingKind::CompilerCrash,
                 &sig,
                 &[],
-                out_dir,
                 max_reduce_calls,
                 do_reduce,
-                shared,
+                store,
             )?;
             return Ok(());
         }
         let mid = units.len() / 2;
-        process_batch(runner, &units[..mid], modes, out_dir, max_reduce_calls, do_reduce, shared)?;
-        process_batch(runner, &units[mid..], modes, out_dir, max_reduce_calls, do_reduce, shared)?;
+        process_batch(runner, camp_name, &units[..mid], modes, max_reduce_calls, do_reduce, store)?;
+        process_batch(runner, camp_name, &units[mid..], modes, max_reduce_calls, do_reduce, store)?;
         return Ok(());
     }
 
     if !check.ok {
         if units.len() == 1 {
-            shared.lock().unwrap().summary.check_rejected += 1;
+            let mut g = store.lock().unwrap();
+            g.state.total_generated += 1;
+            g.state.total_rejected += 1;
+            let ce = g.state.per_campaign.entry(camp_name.into()).or_default();
+            ce.generated += 1;
+            ce.check_rejected += 1;
             return Ok(());
         }
         let rejected = extract_rejected_slots(&check.diagnostics, units.len());
         if !rejected.is_empty() && rejected.len() < units.len() {
             let rej_set: HashSet<usize> = rejected.into_iter().collect();
-            shared.lock().unwrap().summary.check_rejected += rej_set.len() as u64;
+            {
+                let mut g = store.lock().unwrap();
+                let n = rej_set.len() as u64;
+                g.state.total_generated += n;
+                g.state.total_rejected += n;
+                let ce = g.state.per_campaign.entry(camp_name.into()).or_default();
+                ce.generated += n;
+                ce.check_rejected += n;
+            }
             let survivors: Vec<CaseUnit> = units
                 .iter()
                 .enumerate()
@@ -1390,21 +1845,20 @@ fn process_batch(
                 .collect();
             return process_batch(
                 runner,
+                camp_name,
                 &survivors,
                 modes,
-                out_dir,
                 max_reduce_calls,
                 do_reduce,
-                shared,
+                store,
             );
         }
         let mid = units.len() / 2;
-        process_batch(runner, &units[..mid], modes, out_dir, max_reduce_calls, do_reduce, shared)?;
-        process_batch(runner, &units[mid..], modes, out_dir, max_reduce_calls, do_reduce, shared)?;
+        process_batch(runner, camp_name, &units[..mid], modes, max_reduce_calls, do_reduce, store)?;
+        process_batch(runner, camp_name, &units[mid..], modes, max_reduce_calls, do_reduce, store)?;
         return Ok(());
     }
 
-    shared.lock().unwrap().summary.check_accepted += units.len() as u64;
     let mut runs = Vec::with_capacity(modes.len());
     for &m in modes {
         runs.push(runner.run_mode(&workdir, &db, m, units.len())?);
@@ -1412,11 +1866,20 @@ fn process_batch(
 
     let whole_batch_infra = runs.iter().any(|r| r.timed_out || r.parse_error.is_some());
     if whole_batch_infra && units.len() > 1 {
-        shared.lock().unwrap().summary.check_accepted -= units.len() as u64;
         let mid = units.len() / 2;
-        process_batch(runner, &units[..mid], modes, out_dir, max_reduce_calls, do_reduce, shared)?;
-        process_batch(runner, &units[mid..], modes, out_dir, max_reduce_calls, do_reduce, shared)?;
+        process_batch(runner, camp_name, &units[..mid], modes, max_reduce_calls, do_reduce, store)?;
+        process_batch(runner, camp_name, &units[mid..], modes, max_reduce_calls, do_reduce, store)?;
         return Ok(());
+    }
+
+    {
+        let mut g = store.lock().unwrap();
+        let n = units.len() as u64;
+        g.state.total_generated += n;
+        g.state.total_accepted += n;
+        let ce = g.state.per_campaign.entry(camp_name.into()).or_default();
+        ce.generated += n;
+        ce.check_accepted += n;
     }
 
     for (slot, unit) in units.iter().enumerate() {
@@ -1431,10 +1894,9 @@ fn process_batch(
                     FindingKind::CompilerCrash,
                     "isolated_check_crash",
                     &iso_runs,
-                    out_dir,
                     max_reduce_calls,
                     do_reduce,
-                    shared,
+                    store,
                 )?;
             } else if iso_ck.ok {
                 if let Some((ikind, isig)) = analyze_slot(&iso_runs, 0) {
@@ -1445,10 +1907,9 @@ fn process_batch(
                         ikind,
                         &isig,
                         &iso_runs,
-                        out_dir,
                         max_reduce_calls,
                         do_reduce,
-                        shared,
+                        store,
                     )?;
                 } else {
                     let bsig = format!("batch_only:{sig}");
@@ -1459,22 +1920,33 @@ fn process_batch(
                         kind,
                         &bsig,
                         &runs,
-                        out_dir,
                         0,
                         false,
-                        shared,
+                        store,
                     )?;
                 }
             }
         } else {
-            let mut g = shared.lock().unwrap();
-            g.summary.executed_ok += 1;
-            if let Some(first_run) = runs.first() {
-                match first_run.outcomes[slot] {
-                    Outcome::Value { .. } => g.summary.runtime_values += 1,
-                    Outcome::Trap { .. } => g.summary.runtime_traps += 1,
-                    _ => {}
+            let mut g = store.lock().unwrap();
+            let first_out = runs.first().map(|r| &r.outcomes[slot]);
+            match first_out {
+                Some(Outcome::Value { .. }) => {
+                    g.state.total_values += 1;
+                    g.state
+                        .per_campaign
+                        .entry(camp_name.into())
+                        .or_default()
+                        .runtime_values += 1;
                 }
+                Some(Outcome::Trap { .. }) => {
+                    g.state.total_traps += 1;
+                    g.state
+                        .per_campaign
+                        .entry(camp_name.into())
+                        .or_default()
+                        .runtime_traps += 1;
+                }
+                _ => {}
             }
         }
     }
@@ -1489,21 +1961,17 @@ fn record_finding(
     kind: FindingKind,
     sig: &str,
     runs: &[ModeRun],
-    out_dir: &Path,
     max_reduce_calls: usize,
     do_reduce: bool,
-    shared: &Mutex<SharedState>,
+    store: &Mutex<RunStore>,
 ) -> Result<()> {
-    let fp = fingerprint_finding(&kind, sig);
-    let dedup_key = format!("{fp}|{}", unit.tags.join("+"));
-    {
-        let mut guard = shared.lock().unwrap();
-        guard.summary.findings_total += 1;
-        if !guard.seen_sigs.insert(dedup_key) {
-            return Ok(());
-        }
-        guard.summary.findings_unique += 1;
-    }
+    let hit = store
+        .lock()
+        .unwrap()
+        .register_hit_fingerprint(&unit.campaign, &kind, sig, &unit.tags);
+    let Some((bug_id, fp)) = hit else {
+        return Ok(());
+    };
 
     let (final_src, final_prog, orig_lines, red_lines) = if do_reduce && max_reduce_calls > 0 {
         let out = reduce_case(runner, unit, modes, &kind, sig, max_reduce_calls)?;
@@ -1519,76 +1987,31 @@ fn record_finding(
         (s, unit.program.clone(), n, n)
     };
 
-    let dir_name = format!(
-        "{}-seed-{}-{}-{}",
-        unit.campaign,
-        unit.seed,
-        &fp[..8],
-        sanitize_filename(sig)
-    );
-    let repro_dir = out_dir.join(dir_name);
-    fs::create_dir_all(&repro_dir)?;
-    fs::write(repro_dir.join("repro.blood"), &final_src)?;
-    fs::write(
-        repro_dir.join("package.blood"),
-        "Package { name: \"bsfuzz\" }\n",
-    )?;
-    if let Some(ref prog) = final_prog {
-        fs::write(
-            repro_dir.join("program.json"),
-            serde_json::to_string_pretty(prog)?,
-        )?;
-    }
-
     let outcomes = if runs.is_empty() {
         HashMap::new()
     } else {
         summarize_slot_outcomes(runs, 0)
     };
 
-    let saved = SavedFinding {
-        seed: unit.seed,
+    let entry = store.lock().unwrap().drop_blood_finding(
+        &bug_id,
+        &fp,
+        unit.seed,
+        &unit.campaign,
         kind,
-        fingerprint: fp,
-        signature: sig.to_string(),
-        tags: unit.tags.clone(),
-        outcomes,
-        original_lines: orig_lines,
-        reduced_lines: red_lines,
-        repro_dir: repro_dir.display().to_string(),
-    };
-    fs::write(
-        repro_dir.join("meta.json"),
-        serde_json::to_string_pretty(&saved)?,
+        sig,
+        &unit.tags,
+        &outcomes,
+        &final_src,
+        None,
+        final_prog,
+        orig_lines,
+        red_lines,
+        None,
     )?;
     eprintln!(
-        "[FOUND] seed={} kind={:?} fp={} sig={} lines={}->{} dir={}",
-        saved.seed,
-        saved.kind,
-        &saved.fingerprint[..8],
-        saved.signature,
-        saved.original_lines,
-        saved.reduced_lines,
-        saved.repro_dir
+        "[HIT] {} ({}) seed={} kind={:?} lines={}->{} -> {}",
+        entry.bug_id, unit.campaign, unit.seed, entry.kind, orig_lines, red_lines, entry.primary_file
     );
-    shared.lock().unwrap().summary.repros.push(saved);
     Ok(())
-}
-
-fn sanitize_filename(s: &str) -> String {
-    let mut out: String = s
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(40)
-        .collect();
-    if out.is_empty() {
-        out.push_str("finding");
-    }
-    out
 }

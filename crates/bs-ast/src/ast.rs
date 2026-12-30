@@ -17,6 +17,9 @@ pub struct Program {
     pub entry_fn: String,
     /// Optional expected `const` parity pairs `(const_name, runtime_call_expr)` asserted before returning.
     pub const_checks: Vec<(String, Expr)>,
+    /// When true, `entry_fn` needs `{ std.tasks.Tasks }` and `test` compares `Tasks.Deterministic` vs `PoolTasks`.
+    #[serde(default)]
+    pub compare_pool_in_test: bool,
     /// Optional raw extra declarations (escape hatch for specialized campaigns).
     pub extra_decls: Vec<String>,
 }
@@ -56,6 +59,9 @@ pub struct FnDecl {
     pub attrs: FnAttrs,
     pub params: Vec<Param>,
     pub ret_ty: Ty,
+    /// Optional explicit view origin list (`-> view str from { a, b }`).
+    #[serde(default)]
+    pub return_origins: Vec<String>,
     pub needs: Vec<String>,
     pub fails: Vec<EnumId>,
     pub requires: Option<Expr>,
@@ -202,6 +208,11 @@ pub enum Stmt {
         ty: Ty,
         init: Expr,
     },
+    /// Tuple destructuring binding `let (a, b, ...) = expr` (used for `all { ... }` etc.).
+    LetTuple {
+        names: Vec<String>,
+        init: Expr,
+    },
     Assign {
         place: Place,
         op: AssignOp,
@@ -241,8 +252,16 @@ pub enum Stmt {
     Defer {
         body: Block,
     },
+    ErrDefer {
+        body: Block,
+    },
     Provide {
         layer: String,
+        body: Block,
+    },
+    /// Structured concurrency `scope { ... }` or `scope(max_concurrency = N) { ... }`.
+    Scope {
+        max_concurrency: Option<u32>,
         body: Block,
     },
     Return(Option<Expr>),
@@ -505,6 +524,27 @@ pub enum Expr {
         base: Box<Expr>,
         lo: Box<Expr>,
         hi: Box<Expr>,
+    },
+    /// Explicit `move place` expression.
+    MovePlace(Place),
+    /// Structured concurrency `fork { ... }` task spawn expression.
+    Fork(Box<Block>),
+    /// Structured concurrency `all { e1, e2, ... }` concurrent tuple join expression.
+    All(Vec<Expr>),
+    /// `scope { ... }` in expression position returning tail value.
+    ScopeExpr {
+        max_concurrency: Option<u32>,
+        body: Box<Block>,
+    },
+    /// `provide { Layer } { ... }` in expression position returning tail value.
+    ProvideExpr {
+        layer: String,
+        body: Box<Block>,
+    },
+    /// Blood closure literal `{ p1, mut p2 => body }`.
+    Closure {
+        params: Vec<(ParamMode, String)>,
+        body: Box<Block>,
     },
 }
 
