@@ -138,6 +138,8 @@ impl PrimTy {
 
 pub type StructId = usize;
 pub type EnumId = usize;
+pub type TraitId = usize;
+pub type RefinedId = usize;
 
 /// First-class Blood type node.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -145,6 +147,10 @@ pub enum Ty {
     Prim(PrimTy),
     Struct(StructId),
     Enum(EnumId),
+    GenericStruct(StructId, Vec<Ty>),
+    GenericEnum(EnumId, Vec<Ty>),
+    Refined(RefinedId),
+    TypeParam(String),
     Tuple(Vec<Ty>),
     Array(Box<Ty>, usize),
     Option(Box<Ty>),
@@ -153,6 +159,8 @@ pub enum Ty {
     Slice(Box<Ty>),
     Box(Box<Ty>),
     Simd(PrimTy, usize),
+    FnPtr(Vec<Ty>, Box<Ty>),
+    ClosureTy(Vec<(crate::ast::ParamMode, Ty)>, Box<Ty>),
     /// Let Blood infer the local binding's type (used for `Task<T, E>`, `Shared`, `Channel`, etc.).
     Inferred,
 }
@@ -208,12 +216,40 @@ impl Ty {
     /// True if this type contains any `view T` or `[T]` slice inside it.
     pub fn contains_view(&self, tt: &TypeTable) -> bool {
         match self {
-            Self::Prim(_) | Self::Simd(_, _) | Self::Inferred => false,
+            Self::Prim(_)
+            | Self::Simd(_, _)
+            | Self::Inferred
+            | Self::Refined(_)
+            | Self::TypeParam(_)
+            | Self::FnPtr(_, _) => false,
             Self::View(_) | Self::Slice(_) => true,
+            Self::ClosureTy(params, ret) => {
+                params.iter().any(|(_, t)| t.contains_view(tt)) || ret.contains_view(tt)
+            }
             Self::Option(inner) | Self::Vec(inner) | Self::Array(inner, _) | Self::Box(inner) => {
                 inner.contains_view(tt)
             }
             Self::Tuple(elems) => elems.iter().any(|t| t.contains_view(tt)),
+            Self::GenericStruct(id, args) => {
+                args.iter().any(|t| t.contains_view(tt))
+                    || tt
+                        .structs
+                        .get(*id)
+                        .map(|s| s.fields.iter().any(|f| f.ty.contains_view(tt)))
+                        .unwrap_or(false)
+            }
+            Self::GenericEnum(id, args) => {
+                args.iter().any(|t| t.contains_view(tt))
+                    || tt
+                        .enums
+                        .get(*id)
+                        .map(|e| {
+                            e.variants
+                                .iter()
+                                .any(|v| v.fields.iter().any(|f| f.ty.contains_view(tt)))
+                        })
+                        .unwrap_or(false)
+            }
             Self::Struct(id) => tt
                 .structs
                 .get(*id)
@@ -235,12 +271,29 @@ impl Ty {
     pub fn is_copy(&self, tt: &TypeTable) -> bool {
         match self {
             Self::Prim(p) => p.is_copy(),
-            Self::Simd(_, _) => true,
-            Self::Vec(_) | Self::Box(_) | Self::Inferred => false,
+            Self::Simd(_, _) | Self::FnPtr(_, _) => true,
+            Self::Refined(id) => tt
+                .refined
+                .get(*id)
+                .map(|r| r.base_ty.is_copy())
+                .unwrap_or(true),
+            Self::Vec(_) | Self::Box(_) | Self::Inferred | Self::TypeParam(_) | Self::ClosureTy(_, _) => false,
             Self::View(_) | Self::Slice(_) => true, // views copy the borrow handle
             Self::Option(inner) => inner.is_copy(tt),
             Self::Array(inner, _) => inner.is_copy(tt),
             Self::Tuple(elems) => elems.iter().all(|t| t.is_copy(tt)),
+            Self::GenericStruct(id, args) => {
+                args.iter().all(|t| t.is_copy(tt))
+                    && tt
+                        .structs
+                        .get(*id)
+                        .map(|s| s.derive_copy)
+                        .unwrap_or(false)
+            }
+            Self::GenericEnum(id, args) => {
+                args.iter().all(|t| t.is_copy(tt))
+                    && tt.enums.get(*id).map(|e| e.derive_copy).unwrap_or(false)
+            }
             Self::Struct(id) => tt
                 .structs
                 .get(*id)
@@ -263,24 +316,40 @@ impl Ty {
     pub fn is_const_safe(&self, tt: &TypeTable) -> bool {
         match self {
             Self::Prim(p) => p.is_int() || matches!(p, PrimTy::Bool),
+            Self::Refined(id) => tt
+                .refined
+                .get(*id)
+                .map(|r| r.base_ty.is_int())
+                .unwrap_or(false),
             Self::Tuple(elems) => elems.iter().all(|t| t.is_const_safe(tt)),
             Self::Array(inner, _) => inner.is_const_safe(tt),
             Self::Option(inner) => inner.is_const_safe(tt),
             Self::Struct(id) => tt
                 .structs
                 .get(*id)
-                .map(|s| s.fields.iter().all(|f| f.ty.is_const_safe(tt)))
+                .map(|s| s.type_params.is_empty() && s.fields.iter().all(|f| f.ty.is_const_safe(tt)))
                 .unwrap_or(false),
             Self::Enum(id) => tt
                 .enums
                 .get(*id)
                 .map(|e| {
-                    e.variants
-                        .iter()
-                        .all(|v| v.fields.iter().all(|f| f.ty.is_const_safe(tt)))
+                    e.type_params.is_empty()
+                        && e.variants
+                            .iter()
+                            .all(|v| v.fields.iter().all(|f| f.ty.is_const_safe(tt)))
                 })
                 .unwrap_or(false),
-            Self::Vec(_) | Self::View(_) | Self::Slice(_) | Self::Box(_) | Self::Simd(_, _) | Self::Inferred => false,
+            Self::GenericStruct(_, _)
+            | Self::GenericEnum(_, _)
+            | Self::TypeParam(_)
+            | Self::FnPtr(_, _)
+            | Self::ClosureTy(_, _)
+            | Self::Vec(_)
+            | Self::View(_)
+            | Self::Slice(_)
+            | Self::Box(_)
+            | Self::Simd(_, _)
+            | Self::Inferred => false,
         }
     }
 
@@ -288,6 +357,12 @@ impl Ty {
     pub fn approx_bytes(&self, tt: &TypeTable) -> usize {
         match self {
             Self::Prim(p) => p.byte_size(),
+            Self::Refined(id) => tt
+                .refined
+                .get(*id)
+                .map(|r| r.base_ty.byte_size())
+                .unwrap_or(8),
+            Self::TypeParam(_) | Self::FnPtr(_, _) | Self::ClosureTy(_, _) => 8,
             Self::View(_) | Self::Slice(_) => 16,
             Self::Box(_) => 8,
             Self::Vec(_) => 24,
@@ -296,6 +371,8 @@ impl Ty {
             Self::Array(inner, len) => inner.approx_bytes(tt).saturating_mul(*len),
             Self::Tuple(elems) => elems.iter().map(|t| t.approx_bytes(tt)).sum(),
             Self::Option(inner) => inner.approx_bytes(tt) + 8,
+            Self::GenericStruct(_, args) => args.iter().map(|t| t.approx_bytes(tt)).sum::<usize>().max(8),
+            Self::GenericEnum(_, args) => args.iter().map(|t| t.approx_bytes(tt)).max().unwrap_or(0) + 8,
             Self::Struct(id) => tt
                 .structs
                 .get(*id)
@@ -323,6 +400,16 @@ impl Ty {
             Self::Prim(p) => p.name().to_string(),
             Self::Struct(id) => format!("{type_prefix}{}", tt.structs[*id].name),
             Self::Enum(id) => format!("{type_prefix}{}", tt.enums[*id].name),
+            Self::GenericStruct(id, args) => {
+                let ts: Vec<String> = args.iter().map(|t| t.render(tt, type_prefix)).collect();
+                format!("{type_prefix}{}<{}>", tt.structs[*id].name, ts.join(", "))
+            }
+            Self::GenericEnum(id, args) => {
+                let ts: Vec<String> = args.iter().map(|t| t.render(tt, type_prefix)).collect();
+                format!("{type_prefix}{}<{}>", tt.enums[*id].name, ts.join(", "))
+            }
+            Self::Refined(id) => format!("{type_prefix}{}", tt.refined[*id].name),
+            Self::TypeParam(name) => name.clone(),
             Self::Tuple(elems) => {
                 if elems.is_empty() {
                     "()".to_string()
@@ -338,7 +425,25 @@ impl Ty {
             Self::View(inner) => format!("view {}", inner.render(tt, type_prefix)),
             Self::Slice(inner) => format!("[{}]", inner.render(tt, type_prefix)),
             Self::Box(inner) => format!("Box<{}>", inner.render(tt, type_prefix)),
-            Self::Simd(p, lanes) => format!("std.simd.Simd<{}, {}>", p.name(), lanes),
+            Self::Simd(p, lanes) => format!("simd<{}, {}>", p.name(), lanes),
+            Self::FnPtr(params, ret) => {
+                let ps: Vec<String> = params.iter().map(|t| t.render(tt, type_prefix)).collect();
+                format!("fn({}) -> {}", ps.join(", "), ret.render(tt, type_prefix))
+            }
+            Self::ClosureTy(params, ret) => {
+                let ps: Vec<String> = params
+                    .iter()
+                    .map(|(m, t)| {
+                        let pfx = match m {
+                            crate::ast::ParamMode::Borrow => "",
+                            crate::ast::ParamMode::Mut => "mut ",
+                            crate::ast::ParamMode::Move => "move ",
+                        };
+                        format!("{pfx}{}", t.render(tt, type_prefix))
+                    })
+                    .collect();
+                format!("({}) -> {}", ps.join(", "), ret.render(tt, type_prefix))
+            }
             Self::Inferred => "_".to_string(),
         }
     }
@@ -358,6 +463,8 @@ pub struct StructDef {
     pub id: StructId,
     pub name: String,
     pub is_pub: bool,
+    #[serde(default)]
+    pub type_params: Vec<String>,
     pub repr_c: bool,
     pub align: Option<u32>,
     pub derive_copy: bool,
@@ -377,11 +484,58 @@ pub struct EnumDef {
     pub id: EnumId,
     pub name: String,
     pub is_pub: bool,
+    #[serde(default)]
+    pub type_params: Vec<String>,
     pub is_error: bool,
     pub derive_copy: bool,
     pub derive_eq: bool,
     pub derive_show: bool,
     pub variants: Vec<VariantDef>,
+}
+
+/// Refined type declaration (`pub type SmallIdx = u64 where self < 4u64`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefinedDef {
+    pub id: RefinedId,
+    pub name: String,
+    pub is_pub: bool,
+    pub base_ty: PrimTy,
+    pub pred: crate::ast::Expr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraitMethodDef {
+    pub name: String,
+    pub params: Vec<crate::ast::Param>,
+    pub ret_ty: Ty,
+    pub default_body: Option<crate::ast::Block>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraitDef {
+    pub id: TraitId,
+    pub name: String,
+    pub is_pub: bool,
+    #[serde(default)]
+    pub type_params: Vec<String>,
+    pub methods: Vec<TraitMethodDef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImplMethodDef {
+    pub name: String,
+    pub params: Vec<crate::ast::Param>,
+    pub ret_ty: Ty,
+    pub body: crate::ast::Block,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImplDef {
+    #[serde(default)]
+    pub type_params: Vec<(String, Vec<String>)>,
+    pub trait_name: String,
+    pub target_ty: Ty,
+    pub methods: Vec<ImplMethodDef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -417,16 +571,29 @@ pub struct LayerDef {
     pub ops: Vec<LayerOp>,
 }
 
-/// Complete registry of user-defined types, services, and layers in a `Program`.
+/// Complete registry of user-defined types, traits, impls, refined types, services, and layers in a `Program`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TypeTable {
+    #[serde(default)]
+    pub refined: Vec<RefinedDef>,
     pub structs: Vec<StructDef>,
     pub enums: Vec<EnumDef>,
+    #[serde(default)]
+    pub traits: Vec<TraitDef>,
+    #[serde(default)]
+    pub impls: Vec<ImplDef>,
     pub services: Vec<ServiceDef>,
     pub layers: Vec<LayerDef>,
 }
 
 impl TypeTable {
+    pub fn add_refined(&mut self, mut def: RefinedDef) -> RefinedId {
+        let id = self.refined.len();
+        def.id = id;
+        self.refined.push(def);
+        id
+    }
+
     pub fn add_struct(&mut self, mut def: StructDef) -> StructId {
         let id = self.structs.len();
         def.id = id;
@@ -439,6 +606,17 @@ impl TypeTable {
         def.id = id;
         self.enums.push(def);
         id
+    }
+
+    pub fn add_trait(&mut self, mut def: TraitDef) -> TraitId {
+        let id = self.traits.len();
+        def.id = id;
+        self.traits.push(def);
+        id
+    }
+
+    pub fn add_impl(&mut self, def: ImplDef) {
+        self.impls.push(def);
     }
 
     pub fn error_enums(&self) -> Vec<EnumId> {
@@ -460,13 +638,51 @@ impl TypeTable {
     /// Collect all user struct & enum IDs referenced by `ty` (for dead-type elimination in reducer).
     pub fn collect_referenced_types(&self, ty: &Ty, structs: &mut BTreeSet<StructId>, enums: &mut BTreeSet<EnumId>) {
         match ty {
-            Ty::Prim(_) | Ty::Simd(_, _) | Ty::Inferred => {}
+            Ty::Prim(_) | Ty::Simd(_, _) | Ty::Inferred | Ty::Refined(_) | Ty::TypeParam(_) => {}
             Ty::Option(t) | Ty::Vec(t) | Ty::View(t) | Ty::Slice(t) | Ty::Box(t) | Ty::Array(t, _) => {
                 self.collect_referenced_types(t, structs, enums);
             }
             Ty::Tuple(ts) => {
                 for t in ts {
                     self.collect_referenced_types(t, structs, enums);
+                }
+            }
+            Ty::FnPtr(ps, ret) => {
+                for t in ps {
+                    self.collect_referenced_types(t, structs, enums);
+                }
+                self.collect_referenced_types(ret, structs, enums);
+            }
+            Ty::ClosureTy(ps, ret) => {
+                for (_, t) in ps {
+                    self.collect_referenced_types(t, structs, enums);
+                }
+                self.collect_referenced_types(ret, structs, enums);
+            }
+            Ty::GenericStruct(id, args) => {
+                for t in args {
+                    self.collect_referenced_types(t, structs, enums);
+                }
+                if structs.insert(*id) {
+                    if let Some(s) = self.structs.get(*id) {
+                        for f in &s.fields {
+                            self.collect_referenced_types(&f.ty, structs, enums);
+                        }
+                    }
+                }
+            }
+            Ty::GenericEnum(id, args) => {
+                for t in args {
+                    self.collect_referenced_types(t, structs, enums);
+                }
+                if enums.insert(*id) {
+                    if let Some(e) = self.enums.get(*id) {
+                        for v in &e.variants {
+                            for f in &v.fields {
+                                self.collect_referenced_types(&f.ty, structs, enums);
+                            }
+                        }
+                    }
                 }
             }
             Ty::Struct(id) => {

@@ -5,7 +5,9 @@ use crate::ast::{
     SafeOp, Stmt, UnOp,
 };
 use crate::safe_math::render_safe_math_prelude;
-use crate::types::{EnumDef, LayerDef, PrimTy, ServiceDef, StructDef, TypeTable};
+use crate::types::{
+    EnumDef, ImplDef, LayerDef, PrimTy, RefinedDef, ServiceDef, StructDef, TraitDef, TypeTable,
+};
 use std::fmt::Write;
 
 struct Printer<'a> {
@@ -45,6 +47,118 @@ impl<'a> Printer<'a> {
         self.out.push('\n');
     }
 
+    fn fmt_trait_bound(&self, b: &str) -> String {
+        if b.contains('.') || b.starts_with('?') {
+            b.to_string()
+        } else {
+            format!("{}{b}", self.type_prefix)
+        }
+    }
+
+    fn fmt_type_params_with_bounds(&self, tps: &[(String, Vec<String>)]) -> String {
+        if tps.is_empty() {
+            return String::new();
+        }
+        let parts: Vec<String> = tps
+            .iter()
+            .map(|(tp, bounds)| {
+                if bounds.is_empty() {
+                    tp.clone()
+                } else {
+                    let bs: Vec<String> = bounds.iter().map(|b| self.fmt_trait_bound(b)).collect();
+                    format!("{tp}: {}", bs.join(" + "))
+                }
+            })
+            .collect();
+        format!("<{}>", parts.join(", "))
+    }
+
+    fn emit_refined(&mut self, r: &RefinedDef) {
+        let vis = if r.is_pub { "pub " } else { "" };
+        let pred_s = self.fmt_expr(&r.pred);
+        self.line(&format!(
+            "{vis}type {}{} = {} where {pred_s}",
+            self.type_prefix,
+            r.name,
+            r.base_ty.name()
+        ));
+    }
+
+    fn emit_trait(&mut self, tr: &TraitDef) {
+        let vis = if tr.is_pub { "pub " } else { "" };
+        let tps = if tr.type_params.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", tr.type_params.join(", "))
+        };
+        self.line(&format!("{vis}trait {}{}{tps} {{", self.type_prefix, tr.name));
+        self.indent += 1;
+        for m in &tr.methods {
+            let ps: Vec<String> = m
+                .params
+                .iter()
+                .map(|p| {
+                    let md = match p.mode {
+                        ParamMode::Borrow => "",
+                        ParamMode::Mut => "mut ",
+                        ParamMode::Move => "move ",
+                    };
+                    format!("{md}{}: {}", p.name, p.ty.render(self.tt, &self.type_prefix))
+                })
+                .collect();
+            let ret_s = if m.ret_ty.is_unit() {
+                String::new()
+            } else {
+                format!(" -> {}", m.ret_ty.render(self.tt, &self.type_prefix))
+            };
+            if let Some(ref body) = m.default_body {
+                self.line(&format!("fn {}({}){ret_s} {{", m.name, ps.join(", ")));
+                self.indent += 1;
+                self.emit_block_inner(body);
+                self.indent -= 1;
+                self.line("}");
+            } else {
+                self.line(&format!("fn {}({}){ret_s};", m.name, ps.join(", ")));
+            }
+        }
+        self.indent -= 1;
+        self.line("}");
+    }
+
+    fn emit_impl(&mut self, im: &ImplDef) {
+        let tps = self.fmt_type_params_with_bounds(&im.type_params);
+        let tr_name = self.fmt_trait_bound(&im.trait_name);
+        let tgt = im.target_ty.render(self.tt, &self.type_prefix);
+        self.line(&format!("impl{tps} {tr_name} for {tgt} {{"));
+        self.indent += 1;
+        for m in &im.methods {
+            let ps: Vec<String> = m
+                .params
+                .iter()
+                .map(|p| {
+                    let md = match p.mode {
+                        ParamMode::Borrow => "",
+                        ParamMode::Mut => "mut ",
+                        ParamMode::Move => "move ",
+                    };
+                    format!("{md}{}: {}", p.name, p.ty.render(self.tt, &self.type_prefix))
+                })
+                .collect();
+            let ret_s = if m.ret_ty.is_unit() {
+                String::new()
+            } else {
+                format!(" -> {}", m.ret_ty.render(self.tt, &self.type_prefix))
+            };
+            self.line(&format!("fn {}({}){ret_s} {{", m.name, ps.join(", ")));
+            self.indent += 1;
+            self.emit_block_inner(&m.body);
+            self.indent -= 1;
+            self.line("}");
+        }
+        self.indent -= 1;
+        self.line("}");
+    }
+
     fn emit_struct(&mut self, s: &StructDef) {
         let mut derives = Vec::new();
         if s.derive_copy {
@@ -66,7 +180,12 @@ impl<'a> Printer<'a> {
             self.line(&format!("@align({a})"));
         }
         let vis = if s.is_pub { "pub " } else { "" };
-        self.line(&format!("{vis}struct {}{} {{", self.type_prefix, s.name));
+        let tps = if s.type_params.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", s.type_params.join(", "))
+        };
+        self.line(&format!("{vis}struct {}{}{tps} {{", self.type_prefix, s.name));
         self.indent += 1;
         for f in &s.fields {
             let fvis = if f.is_pub { "pub " } else { "" };
@@ -97,7 +216,12 @@ impl<'a> Printer<'a> {
             self.line(&format!("@derive({})", derives.join(", ")));
         }
         let vis = if e.is_pub { "pub " } else { "" };
-        self.line(&format!("{vis}enum {}{} {{", self.type_prefix, e.name));
+        let tps = if e.type_params.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", e.type_params.join(", "))
+        };
+        self.line(&format!("{vis}enum {}{}{tps} {{", self.type_prefix, e.name));
         self.indent += 1;
         for v in &e.variants {
             if v.fields.is_empty() {
@@ -258,8 +382,9 @@ impl<'a> Printer<'a> {
                 .collect();
             format!(" fails {{ {} }}", fs.join(", "))
         };
+        let tps = self.fmt_type_params_with_bounds(&f.type_params);
         self.line(&format!(
-            "{vis}fn {fname}({}){ret_s}{needs_s}{fails_s}{req_s}{ens_s} {{",
+            "{vis}fn {fname}{tps}({}){ret_s}{needs_s}{fails_s}{req_s}{ens_s} {{",
             ps.join(", ")
         ));
         self.indent += 1;
@@ -514,6 +639,23 @@ impl<'a> Printer<'a> {
                     format!("{ename}.{variant} {{ {} }}", bs.join(", "))
                 }
             }
+            Pattern::LeadingDotVariant { variant, bindings } => {
+                if bindings.is_empty() {
+                    format!(".{variant}")
+                } else {
+                    let bs: Vec<String> = bindings
+                        .iter()
+                        .map(|(f, b)| {
+                            if f == b {
+                                f.clone()
+                            } else {
+                                format!("{f}: {b}")
+                            }
+                        })
+                        .collect();
+                    format!(".{variant} {{ {} }}", bs.join(", "))
+                }
+            }
             Pattern::OptionSome(b) => format!("Option.Some({b})"),
             Pattern::OptionNone => "Option.None".to_string(),
         }
@@ -670,6 +812,47 @@ impl<'a> Printer<'a> {
                 let q = if *try_q { "?" } else { "" };
                 format!("{}{}({}){q}", self.fn_prefix, callee, xs.join(", "))
             }
+            Expr::GenericCall {
+                callee,
+                type_args,
+                args,
+                try_q,
+            } => {
+                let ts: Vec<String> = type_args
+                    .iter()
+                    .map(|t| t.render(self.tt, &self.type_prefix))
+                    .collect();
+                let xs: Vec<String> = args.iter().map(|a| self.fmt_call_arg(a)).collect();
+                let q = if *try_q { "?" } else { "" };
+                format!(
+                    "{}{}<{}>({}){q}",
+                    self.fn_prefix,
+                    callee,
+                    ts.join(", "),
+                    xs.join(", ")
+                )
+            }
+            Expr::AssocCall {
+                ty,
+                method,
+                type_args,
+                args,
+                try_q,
+            } => {
+                let ty_s = ty.render(self.tt, &self.type_prefix);
+                let ts = if type_args.is_empty() {
+                    String::new()
+                } else {
+                    let inner: Vec<String> = type_args
+                        .iter()
+                        .map(|t| t.render(self.tt, &self.type_prefix))
+                        .collect();
+                    format!("<{}>", inner.join(", "))
+                };
+                let xs: Vec<String> = args.iter().map(|a| self.fmt_call_arg(a)).collect();
+                let q = if *try_q { "?" } else { "" };
+                format!("{ty_s}.{method}{ts}({}){q}", xs.join(", "))
+            }
             Expr::BuiltinCall {
                 path,
                 is_service,
@@ -714,6 +897,22 @@ impl<'a> Printer<'a> {
                 }
                 format!("{sname} {{ {} }}", parts.join(", "))
             }
+            Expr::GenericStructLit {
+                struct_id,
+                type_args,
+                fields,
+            } => {
+                let sname = format!("{}{}", self.type_prefix, self.tt.structs[*struct_id].name);
+                let ts: Vec<String> = type_args
+                    .iter()
+                    .map(|t| t.render(self.tt, &self.type_prefix))
+                    .collect();
+                let parts: Vec<String> = fields
+                    .iter()
+                    .map(|(f, v)| format!("{f}: {}", self.fmt_expr(v)))
+                    .collect();
+                format!("{sname}<{}> {{ {} }}", ts.join(", "), parts.join(", "))
+            }
             Expr::EnumLit {
                 enum_id,
                 variant,
@@ -728,6 +927,27 @@ impl<'a> Printer<'a> {
                         .map(|(f, v)| format!("{f}: {}", self.fmt_expr(v)))
                         .collect();
                     format!("{ename}.{variant} {{ {} }}", fs.join(", "))
+                }
+            }
+            Expr::GenericEnumLit {
+                enum_id,
+                type_args,
+                variant,
+                fields,
+            } => {
+                let ename = format!("{}{}", self.type_prefix, self.tt.enums[*enum_id].name);
+                let ts: Vec<String> = type_args
+                    .iter()
+                    .map(|t| t.render(self.tt, &self.type_prefix))
+                    .collect();
+                if fields.is_empty() {
+                    format!("{ename}<{}>.{variant}", ts.join(", "))
+                } else {
+                    let fs: Vec<String> = fields
+                        .iter()
+                        .map(|(f, v)| format!("{f}: {}", self.fmt_expr(v)))
+                        .collect();
+                    format!("{ename}<{}>.{variant} {{ {} }}", ts.join(", "), fs.join(", "))
                 }
             }
             Expr::TupleLit(elems) => {
@@ -945,12 +1165,26 @@ impl Program {
             self.campaign,
             self.tags.join(", ")
         );
+        for r in &self.types.refined {
+            p.emit_refined(r);
+        }
+        if !self.types.refined.is_empty() {
+            p.out.push('\n');
+        }
         for s in &self.types.structs {
             p.emit_struct(s);
             p.out.push('\n');
         }
         for e in &self.types.enums {
             p.emit_enum(e);
+            p.out.push('\n');
+        }
+        for tr in &self.types.traits {
+            p.emit_trait(tr);
+            p.out.push('\n');
+        }
+        for im in &self.types.impls {
+            p.emit_impl(im);
             p.out.push('\n');
         }
         for svc in &self.types.services {
@@ -1010,6 +1244,21 @@ impl Program {
         }
         p.indent -= 1;
         p.line("}");
+        if slot.is_none() && self.emit_main {
+            p.out.push('\n');
+            p.line("pub fn main() -> u8 {");
+            p.indent += 1;
+            if self.compare_pool_in_test {
+                p.line(&format!(
+                    "let h: u64 = provide {{ std.tasks.PoolTasks }} {{ {entry_name}() }}"
+                ));
+                p.line("if h == 0u64 { 0u8 } else { 1u8 }");
+            } else {
+                p.line(&format!("if {entry_name}() == 0u64 {{ 0u8 }} else {{ 1u8 }}"));
+            }
+            p.indent -= 1;
+            p.line("}");
+        }
         p.out
     }
 }

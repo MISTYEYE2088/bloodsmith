@@ -20,6 +20,9 @@ pub struct Program {
     /// When true, `entry_fn` needs `{ std.tasks.Tasks }` and `test` compares `Tasks.Deterministic` vs `PoolTasks`.
     #[serde(default)]
     pub compare_pool_in_test: bool,
+    /// When true, standalone output also emits `pub fn main() -> u8` so `blood build --emit ir` works directly.
+    #[serde(default)]
+    pub emit_main: bool,
     /// Optional raw extra declarations (escape hatch for specialized campaigns).
     pub extra_decls: Vec<String>,
 }
@@ -57,6 +60,9 @@ pub struct FnDecl {
     pub name: String,
     pub is_pub: bool,
     pub attrs: FnAttrs,
+    /// Generic type parameters and their trait bounds, e.g. `[("T", vec!["Scoreable", "std.Copy"])]`.
+    #[serde(default)]
+    pub type_params: Vec<(String, Vec<String>)>,
     pub params: Vec<Param>,
     pub ret_ty: Ty,
     /// Optional explicit view origin list (`-> view str from { a, b }`).
@@ -294,6 +300,11 @@ pub enum Pattern {
         variant: String,
         bindings: Vec<(String, String)>, // (field_name, local_binding)
     },
+    /// Leading-dot variant pattern `.Variant` or `.Variant { f: b }` (works on both generic and concrete enums).
+    LeadingDotVariant {
+        variant: String,
+        bindings: Vec<(String, String)>,
+    },
     OptionSome(String),
     OptionNone,
 }
@@ -359,10 +370,14 @@ pub enum BinOp {
     Le,
     Gt,
     Ge,
-    // Raw arithmetic (used only inside `@overflow(wrap)` or statically bounded prover expressions)
+    // Raw arithmetic (used inside `@overflow(wrap)` OR interval-proven safe checked ops!)
     Add,
     Sub,
     Mul,
+    Div,
+    Rem,
+    Shl,
+    Shr,
     // Finite float arithmetic
     FAdd,
     FSub,
@@ -386,6 +401,10 @@ impl BinOp {
             Self::Add | Self::FAdd => "+",
             Self::Sub | Self::FSub => "-",
             Self::Mul | Self::FMul => "*",
+            Self::Div => "/",
+            Self::Rem => "%",
+            Self::Shl => "<<",
+            Self::Shr => ">>",
         }
     }
 }
@@ -468,6 +487,21 @@ pub enum Expr {
         args: Vec<CallArg>,
         try_q: bool,
     },
+    /// Call to a generic user-defined function (`foo<T1, T2>(args)`).
+    GenericCall {
+        callee: String,
+        type_args: Vec<Ty>,
+        args: Vec<CallArg>,
+        try_q: bool,
+    },
+    /// Type-associated call (`Type.method(args)` or `T.tag()` or `SmallIdx.check(x)`).
+    AssocCall {
+        ty: Ty,
+        method: String,
+        type_args: Vec<Ty>,
+        args: Vec<CallArg>,
+        try_q: bool,
+    },
     /// Call to a prelude/std/service function (NOT slot-prefixed, except service name when `is_service`).
     BuiltinCall {
         path: String,
@@ -486,8 +520,19 @@ pub enum Expr {
         fields: Vec<(String, Expr)>,
         rest: Option<Box<Expr>>,
     },
+    GenericStructLit {
+        struct_id: StructId,
+        type_args: Vec<Ty>,
+        fields: Vec<(String, Expr)>,
+    },
     EnumLit {
         enum_id: EnumId,
+        variant: String,
+        fields: Vec<(String, Expr)>,
+    },
+    GenericEnumLit {
+        enum_id: EnumId,
+        type_args: Vec<Ty>,
         variant: String,
         fields: Vec<(String, Expr)>,
     },

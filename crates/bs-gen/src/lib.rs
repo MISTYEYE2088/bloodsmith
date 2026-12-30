@@ -10,6 +10,8 @@ pub mod derive_roundtrip;
 pub mod emi;
 pub mod inc_ast;
 pub mod incremental;
+pub mod metamorphic;
+pub mod ortho_ast;
 pub mod own_ast;
 pub mod own_graph;
 pub mod prover;
@@ -42,6 +44,10 @@ pub enum Campaign {
     ConcAst,
     /// Campaign J: Native multi-threaded differential concurrency (`Tasks.Deterministic` vs `PoolTasks`).
     ConcPool,
+    /// Campaign K: Unified orthogonal AST (generics + traits + refined + @align + simd + closures + Arena + interval-tracked raw checked arithmetic).
+    OrthoAst,
+    /// Campaign L: Unified orthogonal AST + structured concurrency (`@align` × `fork`/`scope`/`all` across `Deterministic == PoolTasks`).
+    OrthoConc,
     /// Combined mix rotating across all single-file VM-compatible campaigns.
     Mixed,
 }
@@ -59,6 +65,8 @@ impl Campaign {
             Self::OwnAst => "own-ast",
             Self::ConcAst => "conc-ast",
             Self::ConcPool => "conc-pool",
+            Self::OrthoAst => "ortho-ast",
+            Self::OrthoConc => "ortho-conc",
             Self::Mixed => "mixed",
         }
     }
@@ -77,7 +85,9 @@ pub fn generate_case(campaign: Campaign, seed: u64) -> CaseUnit {
         Campaign::OwnAst => own_ast::generate_own_ast_case(seed),
         Campaign::ConcAst => conc_ast::generate_conc_ast_case(seed),
         Campaign::ConcPool => conc_ast::generate_conc_pool_case(seed),
-        Campaign::Mixed => match seed % 9 {
+        Campaign::OrthoAst => ortho_ast::generate_ortho_ast_case(seed),
+        Campaign::OrthoConc => ortho_ast::generate_ortho_conc_case(seed),
+        Campaign::Mixed => match seed % 10 {
             0 => soundness::generate_soundness_case(seed),
             1 => prover::generate_prover_case(seed),
             2 => abi_diff::generate_abi_diff_case(seed),
@@ -86,7 +96,8 @@ pub fn generate_case(campaign: Campaign, seed: u64) -> CaseUnit {
             5 => own_graph::generate_own_graph_case(seed),
             6 => derive_roundtrip::generate_derive_roundtrip_case(seed),
             7 => own_ast::generate_own_ast_case(seed),
-            _ => conc_ast::generate_conc_ast_case(seed),
+            8 => conc_ast::generate_conc_ast_case(seed),
+            _ => ortho_ast::generate_ortho_ast_case(seed),
         },
     }
 }

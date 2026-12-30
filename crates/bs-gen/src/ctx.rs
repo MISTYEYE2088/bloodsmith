@@ -4,9 +4,164 @@
 //! (Rules 1–16), loop move barriers, `defer` restrictions, `const` purity, `needs` services,
 //! `fails` error sets, and interprocedural function summaries during AST synthesis.
 
-use bs_ast::{EnumId, Param, Place, Ty, TypeTable};
+use bs_ast::{EnumId, Param, Place, PrimTy, Ty, TypeTable};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+
+/// Closed integer interval `[lo, hi]` tracked statically during AST synthesis so the generator
+/// can emit RAW checked arithmetic (`+ - * / % << >>`) and RAW array indexing (`arr[i]`) that
+/// are mathematically proven trap-free — forcing Blood's BIR numeric prover and bounds-check
+/// elimination passes to actually fire instead of hiding behind wrapping `SafeMath` wrappers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Interval {
+    pub lo: i128,
+    pub hi: i128,
+}
+
+impl Interval {
+    pub fn point(v: i128) -> Self {
+        Self { lo: v, hi: v }
+    }
+
+    pub fn range(lo: i128, hi: i128) -> Self {
+        debug_assert!(lo <= hi);
+        Self { lo, hi }
+    }
+
+    pub fn prim_bounds(p: PrimTy) -> (i128, i128) {
+        match p {
+            PrimTy::I8 => (i8::MIN as i128, i8::MAX as i128),
+            PrimTy::I16 => (i16::MIN as i128, i16::MAX as i128),
+            PrimTy::I32 => (i32::MIN as i128, i32::MAX as i128),
+            PrimTy::I64 => (i64::MIN as i128, i64::MAX as i128),
+            PrimTy::U8 => (0, u8::MAX as i128),
+            PrimTy::U16 => (0, u16::MAX as i128),
+            PrimTy::U32 => (0, u32::MAX as i128),
+            PrimTy::U64 => (0, u64::MAX as i128),
+            _ => (0, 0),
+        }
+    }
+
+    pub fn of_prim(p: PrimTy) -> Self {
+        let (lo, hi) = Self::prim_bounds(p);
+        Self { lo, hi }
+    }
+
+    pub fn fits_prim(self, p: PrimTy) -> bool {
+        let (min, max) = Self::prim_bounds(p);
+        self.lo >= min && self.hi <= max
+    }
+
+    pub fn join(self, other: Self) -> Self {
+        Self {
+            lo: self.lo.min(other.lo),
+            hi: self.hi.max(other.hi),
+        }
+    }
+
+    pub fn raw_add(self, rhs: Self, p: PrimTy) -> Option<Self> {
+        let lo = self.lo.checked_add(rhs.lo)?;
+        let hi = self.hi.checked_add(rhs.hi)?;
+        let res = Self { lo, hi };
+        res.fits_prim(p).then_some(res)
+    }
+
+    pub fn raw_sub(self, rhs: Self, p: PrimTy) -> Option<Self> {
+        let lo = self.lo.checked_sub(rhs.hi)?;
+        let hi = self.hi.checked_sub(rhs.lo)?;
+        let res = Self { lo, hi };
+        res.fits_prim(p).then_some(res)
+    }
+
+    pub fn raw_mul(self, rhs: Self, p: PrimTy) -> Option<Self> {
+        let c1 = self.lo.checked_mul(rhs.lo)?;
+        let c2 = self.lo.checked_mul(rhs.hi)?;
+        let c3 = self.hi.checked_mul(rhs.lo)?;
+        let c4 = self.hi.checked_mul(rhs.hi)?;
+        let lo = c1.min(c2).min(c3).min(c4);
+        let hi = c1.max(c2).max(c3).max(c4);
+        let res = Self { lo, hi };
+        res.fits_prim(p).then_some(res)
+    }
+
+    pub fn raw_div(self, rhs: Self, p: PrimTy) -> Option<Self> {
+        // Divisor must exclude 0.
+        if rhs.lo <= 0 && rhs.hi >= 0 {
+            return None;
+        }
+        // Signed MIN / -1 traps.
+        if p.is_signed() {
+            let (min_v, _) = Self::prim_bounds(p);
+            if self.lo <= min_v && rhs.lo <= -1 && rhs.hi >= -1 {
+                return None;
+            }
+        }
+        let c1 = self.lo / rhs.lo;
+        let c2 = self.lo / rhs.hi;
+        let c3 = self.hi / rhs.lo;
+        let c4 = self.hi / rhs.hi;
+        let lo = c1.min(c2).min(c3).min(c4);
+        let hi = c1.max(c2).max(c3).max(c4);
+        let res = Self { lo, hi };
+        res.fits_prim(p).then_some(res)
+    }
+
+    pub fn raw_rem(self, rhs: Self, p: PrimTy) -> Option<Self> {
+        if rhs.lo <= 0 && rhs.hi >= 0 {
+            return None;
+        }
+        if p.is_signed() {
+            let (min_v, _) = Self::prim_bounds(p);
+            if self.lo <= min_v && rhs.lo <= -1 && rhs.hi >= -1 {
+                return None;
+            }
+        }
+        let max_abs_div = rhs.lo.abs().max(rhs.hi.abs());
+        let bound = max_abs_div.saturating_sub(1);
+        let lo = if self.lo < 0 { -bound } else { 0 };
+        let hi = if self.hi > 0 { bound } else { 0 };
+        let res = Self { lo, hi };
+        res.fits_prim(p).then_some(res)
+    }
+
+    pub fn raw_shl(self, rhs: Self, p: PrimTy) -> Option<Self> {
+        let bits = p.bit_width() as i128;
+        if rhs.lo < 0 || rhs.hi >= bits {
+            return None;
+        }
+        // Shifting a non-negative bounded value safely without changing sign/overflowing,
+        // or general safe bit-shift (Blood `<<` checks shift amount < bit_width).
+        let (min_v, max_v) = Self::prim_bounds(p);
+        if self.lo >= 0 && rhs.hi <= 30 {
+            if let Some(hi) = self.hi.checked_shl(rhs.hi as u32) {
+                if hi <= max_v {
+                    let lo = self.lo.checked_shl(rhs.lo as u32).unwrap_or(0);
+                    return Some(Self { lo, hi });
+                }
+            }
+        }
+        Some(Self { lo: min_v, hi: max_v })
+    }
+
+    pub fn raw_shr(self, rhs: Self, p: PrimTy) -> Option<Self> {
+        let bits = p.bit_width() as i128;
+        if rhs.lo < 0 || rhs.hi >= bits {
+            return None;
+        }
+        let c1 = self.lo >> (rhs.lo as u32);
+        let c2 = self.lo >> (rhs.hi as u32);
+        let c3 = self.hi >> (rhs.lo as u32);
+        let c4 = self.hi >> (rhs.hi as u32);
+        let lo = c1.min(c2).min(c3).min(c4);
+        let hi = c1.max(c2).max(c3).max(c4);
+        let res = Self { lo, hi };
+        res.fits_prim(p).then_some(res)
+    }
+
+    pub fn can_raw_index(self, len: usize) -> bool {
+        self.lo >= 0 && self.hi < (len as i128)
+    }
+}
 
 /// Csmith-style probability weights and structural complexity budgets.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +242,7 @@ pub struct VarInfo {
     pub scope_depth: usize,
     pub reads: usize,
     pub writes: usize,
+    pub interval: Option<Interval>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -180,6 +336,16 @@ impl GenCtx {
     }
 
     pub fn add_var(&mut self, name: String, ty: Ty, state: VarState) {
+        self.add_var_with_interval(name, ty, state, None);
+    }
+
+    pub fn add_var_with_interval(
+        &mut self,
+        name: String,
+        ty: Ty,
+        state: VarState,
+        interval: Option<Interval>,
+    ) {
         let depth = self.scope_depth();
         if let Some(sc) = self.scopes.last_mut() {
             sc.vars.push(VarInfo {
@@ -189,7 +355,18 @@ impl GenCtx {
                 scope_depth: depth,
                 reads: 0,
                 writes: 0,
+                interval,
             });
+        }
+    }
+
+    pub fn get_interval(&self, name: &str) -> Option<Interval> {
+        self.lookup(name).and_then(|v| v.interval)
+    }
+
+    pub fn set_interval(&mut self, name: &str, iv: Option<Interval>) {
+        if let Some(v) = self.lookup_mut(name) {
+            v.interval = iv;
         }
     }
 
@@ -423,5 +600,23 @@ mod tests {
         ctx.add_var("mut_x".into(), Ty::Prim(PrimTy::I32), VarState::MutParam);
         assert!(ctx.can_mutate_place(&Place::var("mut_x")));
         assert!(!ctx.can_move_var("mut_x"));
+    }
+
+    #[test]
+    fn interval_proves_safe_checked_ops_and_rejects_overflow_or_div_zero() {
+        let a = Interval::range(-500, 500);
+        let b = Interval::range(1, 32);
+        assert_eq!(a.raw_add(b, PrimTy::I32), Some(Interval::range(-499, 532)));
+        assert_eq!(a.raw_mul(b, PrimTy::I32), Some(Interval::range(-16000, 16000)));
+        assert!(a.raw_div(b, PrimTy::I32).is_some());
+        assert!(a.raw_div(Interval::range(-1, 5), PrimTy::I32).is_none());
+        assert!(Interval::range(i8::MIN as i128, 0)
+            .raw_div(Interval::point(-1), PrimTy::I8)
+            .is_none());
+        assert!(Interval::range(100, 120).raw_add(Interval::range(10, 20), PrimTy::I8).is_none());
+        assert!(Interval::range(0, 3).can_raw_index(4));
+        assert!(!Interval::range(0, 4).can_raw_index(4));
+        assert!(Interval::range(0, 10).raw_shl(Interval::range(0, 31), PrimTy::I32).is_some());
+        assert!(Interval::range(0, 10).raw_shl(Interval::range(0, 32), PrimTy::I32).is_none());
     }
 }

@@ -36,6 +36,7 @@ pub fn generate_own_ast_program(seed: u64) -> Program {
 
     // Struct 0: Leaf (owned heap strings + scalars)
     let leaf_id: StructId = tt.add_struct(StructDef {
+                type_params: vec![],
         id: 0,
         name: "Leaf".into(),
         is_pub: true,
@@ -74,6 +75,7 @@ pub fn generate_own_ast_program(seed: u64) -> Program {
 
     // Struct 1: Node (nested Leaf, Box<Leaf>, Vec<str>, owned str, disjoint Copy i64 score)
     let node_id: StructId = tt.add_struct(StructDef {
+                type_params: vec![],
         id: 0,
         name: "Node".into(),
         is_pub: true,
@@ -118,6 +120,7 @@ pub fn generate_own_ast_program(seed: u64) -> Program {
 
     // Struct 2: ViewHolder (Rule 13: struct fields holding `view str`)
     let holder_id: StructId = tt.add_struct(StructDef {
+                type_params: vec![],
         id: 0,
         name: "ViewHolder".into(),
         is_pub: true,
@@ -150,6 +153,7 @@ pub fn generate_own_ast_program(seed: u64) -> Program {
 
     // Struct 3: PlaceView (Rule 13: struct field holding `view Node`)
     let pview_id: StructId = tt.add_struct(StructDef {
+                type_params: vec![],
         id: 0,
         name: "PlaceView".into(),
         is_pub: true,
@@ -176,6 +180,7 @@ pub fn generate_own_ast_program(seed: u64) -> Program {
 
     // Enum 0: OwnErr (heap-owning error enum for fails + errdefer)
     let err_id: EnumId = tt.add_enum(EnumDef {
+                type_params: vec![],
         id: 0,
         name: "OwnErr".into(),
         is_pub: true,
@@ -210,6 +215,7 @@ pub fn generate_own_ast_program(seed: u64) -> Program {
 
     // Enum 1: OwnState (owned payload enum for match + overwrite)
     let state_id: EnumId = tt.add_enum(EnumDef {
+                type_params: vec![],
         id: 0,
         name: "OwnState".into(),
         is_pub: true,
@@ -269,6 +275,7 @@ pub fn generate_own_ast_program(seed: u64) -> Program {
 
     // Helper 1: mk_leaf(seed) -> Leaf
     functions.push(FnDecl {
+            type_params: vec![],
         name: "mk_leaf".into(),
         is_pub: false,
         attrs: FnAttrs {
@@ -323,6 +330,7 @@ pub fn generate_own_ast_program(seed: u64) -> Program {
 
     // Helper 2: mk_node(seed) -> Node
     functions.push(FnDecl {
+            type_params: vec![],
         name: "mk_node".into(),
         is_pub: false,
         attrs: FnAttrs::default(),
@@ -418,6 +426,7 @@ pub fn generate_own_ast_program(seed: u64) -> Program {
 
     // Helper 3: eat_str(move s: str) -> u64 and eat_leaf(move l: Leaf) -> u64
     functions.push(FnDecl {
+            type_params: vec![],
         name: "eat_str".into(),
         is_pub: false,
         attrs: FnAttrs {
@@ -448,6 +457,7 @@ pub fn generate_own_ast_program(seed: u64) -> Program {
     });
 
     functions.push(FnDecl {
+            type_params: vec![],
         name: "eat_leaf".into(),
         is_pub: false,
         attrs: FnAttrs::default(),
@@ -481,6 +491,7 @@ pub fn generate_own_ast_program(seed: u64) -> Program {
         tags.insert("explicit-origins".into());
     }
     functions.push(FnDecl {
+            type_params: vec![],
         name: "pick_view".into(),
         is_pub: false,
         attrs: FnAttrs {
@@ -527,6 +538,7 @@ pub fn generate_own_ast_program(seed: u64) -> Program {
 
     // Helper 5 (Rule 11 multi-hop): chain_view(x: Node, y: Node, pick_x: bool) -> view str
     functions.push(FnDecl {
+            type_params: vec![],
         name: "chain_view".into(),
         is_pub: false,
         attrs: FnAttrs {
@@ -592,6 +604,7 @@ pub fn generate_own_ast_program(seed: u64) -> Program {
 
     // Helper 6 (Rule 5 interprocedural disjoint field mutation!): mutates ONLY `n.score`!
     functions.push(FnDecl {
+            type_params: vec![],
         name: "advance_score".into(),
         is_pub: false,
         attrs: FnAttrs {
@@ -635,6 +648,7 @@ pub fn generate_own_ast_program(seed: u64) -> Program {
     // Helper 7 (Rule 8 temporarily empty `mut` field + `errdefer` + `fail`):
     // Moves `l.tag` out, runs heap churn, restores `l.tag` before BOTH normal return AND fail!
     functions.push(FnDecl {
+            type_params: vec![],
         name: "swap_empty_field".into(),
         is_pub: false,
         attrs: FnAttrs::default(),
@@ -719,6 +733,7 @@ pub fn generate_own_ast_program(seed: u64) -> Program {
 
     // Helper 8 (Rule 12): `provide { std.mem.Arena }` region-scoped slices + defer + loop
     functions.push(FnDecl {
+            type_params: vec![],
         name: "arena_transform".into(),
         is_pub: false,
         attrs: FnAttrs::default(),
@@ -807,6 +822,7 @@ pub fn generate_own_ast_program(seed: u64) -> Program {
 
     // Helper 9 (Rule 14): `Vec<view str>` holding views from 3 distinct owners
     functions.push(FnDecl {
+            type_params: vec![],
         name: "vec_of_views".into(),
         is_pub: false,
         attrs: FnAttrs::default(),
@@ -922,6 +938,7 @@ pub fn generate_own_ast_program(seed: u64) -> Program {
 
     // Helper 10: hash_node(n: Node) -> u64 (deeply reads every owned buffer in Node)
     functions.push(FnDecl {
+            type_params: vec![],
         name: "hash_node".into(),
         is_pub: false,
         attrs: FnAttrs::default(),
@@ -1496,6 +1513,7 @@ pub fn generate_own_ast_program(seed: u64) -> Program {
     }));
 
     functions.push(FnDecl {
+            type_params: vec![],
         name: "case_main".into(),
         is_pub: false,
         attrs: FnAttrs::default(),
@@ -1521,6 +1539,7 @@ pub fn generate_own_ast_program(seed: u64) -> Program {
         entry_fn: "case_main".to_string(),
         const_checks: vec![],
         compare_pool_in_test: false,
+            emit_main: false,
         extra_decls: vec![],
     }
 }

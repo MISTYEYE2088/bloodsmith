@@ -52,6 +52,7 @@ pub fn generate_conc_ast_program(seed: u64, compare_with_pool: bool) -> Program 
 
     // Struct 0: AccState (held inside `Shared<Mutex<AccState>>`; commutative sum + xor + count!)
     let acc_state_id: StructId = tt.add_struct(StructDef {
+                type_params: vec![],
         id: 0,
         name: "AccState".into(),
         is_pub: true,
@@ -84,6 +85,7 @@ pub fn generate_conc_ast_program(seed: u64, compare_with_pool: bool) -> Program 
 
     // Enum 0: ConcErr (heap-owning error for fallible `all { ... }` cancellation cleanup!)
     let err_id: EnumId = tt.add_enum(EnumDef {
+                type_params: vec![],
         id: 0,
         name: "ConcErr".into(),
         is_pub: true,
@@ -234,6 +236,7 @@ pub fn generate_conc_ast_program(seed: u64, compare_with_pool: bool) -> Program 
     };
 
     functions.push(FnDecl {
+            type_params: vec![],
         name: "worker_compute".into(),
         is_pub: false,
         attrs: FnAttrs {
@@ -265,6 +268,7 @@ pub fn generate_conc_ast_program(seed: u64, compare_with_pool: bool) -> Program 
     // Helper 2: fallible_branch(id: u64, should_fail: bool) -> u64 fails { ConcErr }
     // Exercises heap string + defer cleanup during sibling cancellation in `all { ... }`!
     functions.push(FnDecl {
+            type_params: vec![],
         name: "fallible_branch".into(),
         is_pub: false,
         attrs: FnAttrs::default(),
@@ -336,6 +340,7 @@ pub fn generate_conc_ast_program(seed: u64, compare_with_pool: bool) -> Program 
 
     // Helper 3: par_item(x: u64) -> u64 (passed as named fn to `std.tasks.par_map`)
     functions.push(FnDecl {
+            type_params: vec![],
         name: "par_item".into(),
         is_pub: false,
         attrs: FnAttrs::default(),
@@ -1003,6 +1008,7 @@ pub fn generate_conc_ast_program(seed: u64, compare_with_pool: bool) -> Program 
     }
 
     functions.push(FnDecl {
+            type_params: vec![],
         name: "conc_work".into(),
         is_pub: false,
         attrs: FnAttrs::default(),
@@ -1055,6 +1061,7 @@ pub fn generate_conc_ast_program(seed: u64, compare_with_pool: bool) -> Program 
     };
 
     functions.push(FnDecl {
+            type_params: vec![],
         name: "case_main".into(),
         is_pub: false,
         attrs: FnAttrs::default(),
@@ -1084,6 +1091,7 @@ pub fn generate_conc_ast_program(seed: u64, compare_with_pool: bool) -> Program 
         entry_fn: "case_main".to_string(),
         const_checks: vec![],
         compare_pool_in_test: compare_with_pool,
+            emit_main: false,
         extra_decls: vec![],
     }
 }

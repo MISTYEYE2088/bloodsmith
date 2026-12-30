@@ -48,10 +48,11 @@ pub fn instrument_for_emi_probe(orig: &Program) -> (Program, usize) {
         .filter(|f| f.is_const_eligible || f.name == "const_kernel")
         .map(|f| f.name.clone())
         .collect();
+    // Thread `mut bs_emi_hits: u64` parameter into every non-const, non-generic helper.
     let threaded_fns: BTreeSet<String> = probe
         .functions
         .iter()
-        .filter(|f| f.name != probe.entry_fn && !const_fns.contains(&f.name))
+        .filter(|f| f.name != probe.entry_fn && !const_fns.contains(&f.name) && f.type_params.is_empty())
         .map(|f| f.name.clone())
         .collect();
 
@@ -209,6 +210,11 @@ fn instrument_expr(e: &mut Expr, threaded: &BTreeSet<String>, next_slot: &mut us
                 args.push(CallArg::by_mut(Expr::Place(Place::var(EMI_VAR))));
             }
         }
+        Expr::GenericCall { args, .. } | Expr::AssocCall { args, .. } => {
+            for a in args.iter_mut() {
+                instrument_expr(&mut a.expr, threaded, next_slot);
+            }
+        }
         Expr::BuiltinCall { args, .. } => {
             for a in args {
                 instrument_expr(&mut a.expr, threaded, next_slot);
@@ -241,7 +247,9 @@ fn instrument_expr(e: &mut Expr, threaded: &BTreeSet<String>, next_slot: &mut us
                 instrument_expr(r, threaded, next_slot);
             }
         }
-        Expr::EnumLit { fields, .. } => {
+        Expr::EnumLit { fields, .. }
+        | Expr::GenericStructLit { fields, .. }
+        | Expr::GenericEnumLit { fields, .. } => {
             for (_, v) in fields {
                 instrument_expr(v, threaded, next_slot);
             }
@@ -315,7 +323,7 @@ pub fn mutate_emi_variant(
 
     // Walk in the EXACT same function & statement order as `instrument_for_emi_probe`!
     for f in &mut prog.functions {
-        if f.name == entry_name || const_fns.contains(&f.name) {
+        if f.name == entry_name || const_fns.contains(&f.name) || !f.type_params.is_empty() {
             continue;
         }
         let mut live_ints: Vec<(String, PrimTy, bool)> = f

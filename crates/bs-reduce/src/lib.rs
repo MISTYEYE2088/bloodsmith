@@ -643,6 +643,10 @@ fn simplify_expr_once(e: &Expr) -> Vec<Expr> {
             | bs_ast::BinOp::Add
             | bs_ast::BinOp::Sub
             | bs_ast::BinOp::Mul
+            | bs_ast::BinOp::Div
+            | bs_ast::BinOp::Rem
+            | bs_ast::BinOp::Shl
+            | bs_ast::BinOp::Shr
             | bs_ast::BinOp::FAdd
             | bs_ast::BinOp::FSub
             | bs_ast::BinOp::FMul => vec![(**l).clone(), (**r).clone()],
@@ -899,6 +903,7 @@ mod tests {
             name: name.into(),
             is_pub: false,
             attrs: FnAttrs::default(),
+            type_params: vec![],
             params: vec![],
             ret_ty: Ty::u64(),
             return_origins: vec![],
@@ -913,6 +918,7 @@ mod tests {
             name: "case_main".into(),
             is_pub: false,
             attrs: FnAttrs::default(),
+            type_params: vec![],
             params: vec![],
             ret_ty: Ty::u64(),
             return_origins: vec![],
@@ -939,6 +945,7 @@ mod tests {
             entry_fn: "case_main".into(),
             const_checks: vec![],
             compare_pool_in_test: false,
+            emit_main: false,
             extra_decls: vec![],
         };
 

@@ -118,6 +118,7 @@ impl<'a> Synthesizer<'a> {
             entry_fn: "case_main".to_string(),
             const_checks: self.const_checks.clone(),
             compare_pool_in_test: false,
+            emit_main: false,
             extra_decls: Vec::new(),
         }
     }
@@ -200,6 +201,7 @@ impl<'a> Synthesizer<'a> {
             }
 
             self.tt.add_struct(StructDef {
+                type_params: vec![],
                 id: 0,
                 name: format!("S{i}"),
                 is_pub: true,
@@ -280,6 +282,7 @@ impl<'a> Synthesizer<'a> {
             });
 
             self.tt.add_enum(EnumDef {
+                type_params: vec![],
                 id: 0,
                 name: format!("E{i}"),
                 is_pub: true,
@@ -349,6 +352,7 @@ impl<'a> Synthesizer<'a> {
                 });
             }
             let eid = self.tt.add_enum(EnumDef {
+                type_params: vec![],
                 id: 0,
                 name: "FailErr".into(),
                 is_pub: true,
@@ -457,7 +461,17 @@ impl<'a> Synthesizer<'a> {
             Ty::Enum(id) => self.tt.enums.get(*id).map(|e| e.derive_eq).unwrap_or(false),
             Ty::Option(inner) | Ty::Vec(inner) | Ty::Array(inner, _) => self.ty_supports_eq(inner),
             Ty::Tuple(ts) => ts.iter().all(|t| self.ty_supports_eq(t)),
-            Ty::View(_) | Ty::Slice(_) | Ty::Box(_) | Ty::Simd(_, _) | Ty::Inferred => false,
+            Ty::View(_)
+            | Ty::Slice(_)
+            | Ty::Box(_)
+            | Ty::Simd(_, _)
+            | Ty::Inferred
+            | Ty::GenericStruct(_, _)
+            | Ty::GenericEnum(_, _)
+            | Ty::Refined(_)
+            | Ty::TypeParam(_)
+            | Ty::FnPtr(_, _)
+            | Ty::ClosureTy(_, _) => false,
         }
     }
 
@@ -631,6 +645,7 @@ impl<'a> Synthesizer<'a> {
 
         let fn_name = "const_kernel".to_string();
         self.functions.push(FnDecl {
+            type_params: vec![],
             name: fn_name.clone(),
             is_pub: false,
             attrs: FnAttrs {
@@ -882,6 +897,7 @@ impl<'a> Synthesizer<'a> {
                     .all(|p| p.mode == ParamMode::Borrow && p.ty.is_const_safe(&self.tt));
 
         FnDecl {
+            type_params: vec![],
             name,
             is_pub: false,
             attrs: FnAttrs {
@@ -1123,6 +1139,7 @@ impl<'a> Synthesizer<'a> {
         };
 
         FnDecl {
+            type_params: vec![],
             name: "case_main".into(),
             is_pub: false,
             attrs: FnAttrs::default(),
@@ -1890,7 +1907,17 @@ impl<'a> Synthesizer<'a> {
                     elems: xs,
                 }
             }
-            Ty::View(_) | Ty::Slice(_) | Ty::Box(_) | Ty::Simd(_, _) | Ty::Inferred => {
+            Ty::View(_)
+            | Ty::Slice(_)
+            | Ty::Box(_)
+            | Ty::Simd(_, _)
+            | Ty::Inferred
+            | Ty::GenericStruct(_, _)
+            | Ty::GenericEnum(_, _)
+            | Ty::Refined(_)
+            | Ty::TypeParam(_)
+            | Ty::FnPtr(_, _)
+            | Ty::ClosureTy(_, _) => {
                 self.gen_fresh_owned_expr(ctx, ty, 0)
             }
         }
@@ -1957,7 +1984,17 @@ impl<'a> Synthesizer<'a> {
                         .collect(),
                 }
             }
-            Ty::View(_) | Ty::Slice(_) | Ty::Box(_) | Ty::Simd(_, _) | Ty::Inferred => Expr::Lit(Literal::U64(0)),
+            Ty::View(_)
+            | Ty::Slice(_)
+            | Ty::Box(_)
+            | Ty::Simd(_, _)
+            | Ty::Inferred
+            | Ty::GenericStruct(_, _)
+            | Ty::GenericEnum(_, _)
+            | Ty::Refined(_)
+            | Ty::TypeParam(_)
+            | Ty::FnPtr(_, _)
+            | Ty::ClosureTy(_, _) => Expr::Lit(Literal::U64(0)),
         }
     }
 

@@ -14,8 +14,9 @@ pub use ast::{
 pub use safe_math::render_safe_math_prelude;
 pub use stats::AstStats;
 pub use types::{
-    EnumDef, EnumId, FieldDef, LayerDef, LayerOp, PrimTy, ServiceDef, ServiceOp, StructDef,
-    StructId, Ty, TypeTable, VariantDef, ALL_INT_TYS, FLOAT_TYS, SIGNED_INT_TYS, UNSIGNED_INT_TYS,
+    EnumDef, EnumId, FieldDef, ImplDef, ImplMethodDef, LayerDef, LayerOp, PrimTy, RefinedDef,
+    RefinedId, ServiceDef, ServiceOp, StructDef, StructId, TraitDef, TraitId, TraitMethodDef, Ty,
+    TypeTable, VariantDef, ALL_INT_TYS, FLOAT_TYS, SIGNED_INT_TYS, UNSIGNED_INT_TYS,
 };
 
 use serde::{Deserialize, Serialize};
@@ -167,6 +168,7 @@ mod tests {
             id: 0,
             name: "Pair".into(),
             is_pub: false,
+            type_params: vec![],
             repr_c: false,
             align: None,
             derive_copy: true,
@@ -191,6 +193,7 @@ mod tests {
             name: "case_main".into(),
             is_pub: false,
             attrs: FnAttrs::default(),
+            type_params: vec![],
             params: vec![],
             ret_ty: Ty::u64(),
             return_origins: vec![],
@@ -232,6 +235,7 @@ mod tests {
             entry_fn: "case_main".into(),
             const_checks: vec![],
             compare_pool_in_test: false,
+            emit_main: false,
             extra_decls: vec![],
         };
         let standalone = prog.render_standalone();

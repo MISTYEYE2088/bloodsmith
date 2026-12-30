@@ -8,6 +8,9 @@ use std::collections::BTreeSet;
 pub struct AstStats {
     pub structs: usize,
     pub enums: usize,
+    pub refined: usize,
+    pub traits: usize,
+    pub impls: usize,
     pub services: usize,
     pub layers: usize,
     pub consts: usize,
@@ -18,6 +21,7 @@ pub struct AstStats {
     pub max_expr_depth: usize,
     pub user_calls: usize,
     pub safe_math_ops: usize,
+    pub raw_checked_ops: usize,
     pub emi_branches: usize,
     pub features: BTreeSet<String>,
 }
@@ -27,12 +31,30 @@ impl Program {
         let mut st = AstStats {
             structs: self.types.structs.len(),
             enums: self.types.enums.len(),
+            refined: self.types.refined.len(),
+            traits: self.types.traits.len(),
+            impls: self.types.impls.len(),
             services: self.types.services.len(),
             layers: self.types.layers.len(),
             consts: self.consts.len(),
             functions: self.functions.len(),
             ..Default::default()
         };
+        if !self.types.refined.is_empty() {
+            st.features.insert("refined".into());
+        }
+        if !self.types.traits.is_empty() {
+            st.features.insert("traits".into());
+        }
+        if !self.types.impls.is_empty() {
+            st.features.insert("impls".into());
+        }
+        if self.types.structs.iter().any(|s| !s.type_params.is_empty())
+            || self.types.enums.iter().any(|e| !e.type_params.is_empty())
+            || self.functions.iter().any(|f| !f.type_params.is_empty())
+        {
+            st.features.insert("generics".into());
+        }
         if !self.types.structs.is_empty() {
             st.features.insert("structs".into());
         }
@@ -197,7 +219,24 @@ fn walk_expr(e: &Expr, depth: usize, st: &mut AstStats) {
         | Expr::Cast { expr: inner, .. }
         | Expr::OptionSome(inner)
         | Expr::BlackBox(_, inner) => walk_expr(inner, depth + 1, st),
-        Expr::Binary(_, l, r) | Expr::Coalesce { lhs: l, rhs: r } | Expr::HashMix(l, r) => {
+        Expr::Binary(op, l, r) => {
+            if matches!(
+                op,
+                crate::ast::BinOp::Add
+                    | crate::ast::BinOp::Sub
+                    | crate::ast::BinOp::Mul
+                    | crate::ast::BinOp::Div
+                    | crate::ast::BinOp::Rem
+                    | crate::ast::BinOp::Shl
+                    | crate::ast::BinOp::Shr
+            ) {
+                st.raw_checked_ops += 1;
+                st.features.insert("raw_checked_arith".into());
+            }
+            walk_expr(l, depth + 1, st);
+            walk_expr(r, depth + 1, st);
+        }
+        Expr::Coalesce { lhs: l, rhs: r } | Expr::HashMix(l, r) => {
             walk_expr(l, depth + 1, st);
             walk_expr(r, depth + 1, st);
         }
@@ -213,8 +252,13 @@ fn walk_expr(e: &Expr, depth: usize, st: &mut AstStats) {
             walk_expr(r, depth + 1, st);
         }
         Expr::SafeIdx { idx, .. } => walk_expr(idx, depth + 1, st),
-        Expr::UserCall { args, .. } => {
+        Expr::UserCall { args, .. } | Expr::GenericCall { args, .. } => {
             st.user_calls += 1;
+            for a in args {
+                walk_expr(&a.expr, depth + 1, st);
+            }
+        }
+        Expr::AssocCall { args, .. } => {
             for a in args {
                 walk_expr(&a.expr, depth + 1, st);
             }
@@ -239,6 +283,12 @@ fn walk_expr(e: &Expr, depth: usize, st: &mut AstStats) {
             }
             if let Some(r) = rest {
                 walk_expr(r, depth + 1, st);
+            }
+        }
+        Expr::GenericStructLit { fields, .. } | Expr::GenericEnumLit { fields, .. } => {
+            st.features.insert("generics".into());
+            for (_, v) in fields {
+                walk_expr(v, depth + 1, st);
             }
         }
         Expr::EnumLit { fields, .. } => {

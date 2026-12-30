@@ -1,4 +1,6 @@
+mod blowup;
 mod io;
+mod meta_cmd;
 
 use anyhow::{Context, Result};
 use bs_ast::{render_batch, AstStats, CaseUnit, Program};
@@ -38,6 +40,8 @@ enum CliCampaign {
     OwnAst,
     ConcAst,
     ConcPool,
+    OrthoAst,
+    OrthoConc,
     Mixed,
 }
 
@@ -54,6 +58,8 @@ impl From<CliCampaign> for Campaign {
             CliCampaign::OwnAst => Campaign::OwnAst,
             CliCampaign::ConcAst => Campaign::ConcAst,
             CliCampaign::ConcPool => Campaign::ConcPool,
+            CliCampaign::OrthoAst => Campaign::OrthoAst,
+            CliCampaign::OrthoConc => Campaign::OrthoConc,
             CliCampaign::Mixed => Campaign::Mixed,
         }
     }
@@ -71,6 +77,8 @@ fn parse_campaign_name(s: &str) -> Result<Campaign> {
         "own-ast" => Ok(Campaign::OwnAst),
         "conc-ast" => Ok(Campaign::ConcAst),
         "conc-pool" => Ok(Campaign::ConcPool),
+        "ortho-ast" => Ok(Campaign::OrthoAst),
+        "ortho-conc" => Ok(Campaign::OrthoConc),
         "mixed" => Ok(Campaign::Mixed),
         other => anyhow::bail!("unknown campaign: '{other}'"),
     }
@@ -242,7 +250,7 @@ enum Command {
         /// Comma-separated single-file campaigns rotated per round.
         #[arg(
             long,
-            default_value = "csmith,own-ast,abi-diff,prover,simd-closure,own-graph,derive-roundtrip,soundness"
+            default_value = "ortho-ast,csmith,own-ast,abi-diff,prover,simd-closure,own-graph,derive-roundtrip,soundness"
         )]
         campaigns: String,
         #[arg(long, default_value_t = 8)]
@@ -297,6 +305,70 @@ enum Command {
         #[arg(long, default_value_t = 150)]
         max_calls: usize,
         #[arg(long)]
+        out: PathBuf,
+    },
+    /// Run Metamorphic Frontend/Ownership Oracle (M1..M7 + 2-package split) and Real-Corpus Seed Mutator.
+    HuntMeta {
+        #[arg(long, default_value = "blood")]
+        compiler: PathBuf,
+        #[arg(long)]
+        std_store: Option<PathBuf>,
+        #[arg(long)]
+        blood_cc: Option<PathBuf>,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Number of synthesized AST seeds to mutate across M1..M7 (0 to run corpus-only).
+        #[arg(long, default_value_t = 24)]
+        count: u64,
+        /// AST seed source: `ortho-ast`, `csmith`, `own-ast`, or `mixed`.
+        #[arg(long, default_value = "mixed")]
+        source: String,
+        /// Optional real-corpus directories containing `.blood` files to mutate & verify.
+        #[arg(long)]
+        corpus_dir: Vec<PathBuf>,
+        #[arg(long, default_value_t = 60)]
+        max_corpus: usize,
+        #[arg(long, default_value_t = 4)]
+        workers: usize,
+        #[arg(long, default_value = "vm,llvm-ir,wasm32")]
+        modes: String,
+        /// Enable M7 2-package workspace split (`bslib` + `bsapp`) cross-package oracle.
+        #[arg(long, default_value_t = true)]
+        two_pkg: bool,
+        #[arg(long, default_value_t = 25)]
+        timeout: u64,
+        #[arg(long, default_value_t = 2)]
+        blood_jobs: usize,
+        #[arg(long, default_value = "./run-meta")]
+        out: PathBuf,
+        #[arg(long)]
+        resume: bool,
+    },
+    /// Run Compiler Algorithmic Scaling / Memory Blowup Detector across 7 linear-size families.
+    HuntBlowup {
+        #[arg(long, default_value = "blood")]
+        compiler: PathBuf,
+        #[arg(long)]
+        std_store: Option<PathBuf>,
+        #[arg(long)]
+        blood_cc: Option<PathBuf>,
+        /// Optional comma-separated family filter (default: all 9 families).
+        #[arg(long)]
+        families: Option<String>,
+        /// Also run `blood build --emit ir` (monomorphization + BIR + LLVM lowering) after `check`.
+        #[arg(long)]
+        build_ir: bool,
+        #[arg(long, default_value_t = 25)]
+        timeout: u64,
+        /// Flag any single check exceeding this peak RSS (MiB).
+        #[arg(long, default_value_t = 800)]
+        rss_limit_mb: u64,
+        /// Flag any single check exceeding this wall time (ms).
+        #[arg(long, default_value_t = 12000)]
+        time_limit_ms: u128,
+        #[arg(long, default_value_t = 2)]
+        blood_jobs: usize,
+        #[arg(long, default_value = "./run-blowup")]
         out: PathBuf,
     },
 }
@@ -601,6 +673,67 @@ fn main() -> Result<()> {
                 program, compiler, std_store, blood_cc, &modes, timeout, blood_jobs, max_calls, out,
             )?;
         }
+        Command::HuntMeta {
+            compiler,
+            std_store,
+            blood_cc,
+            seed,
+            count,
+            source,
+            corpus_dir,
+            max_corpus,
+            workers,
+            modes,
+            two_pkg,
+            timeout,
+            blood_jobs,
+            out,
+            resume,
+        } => {
+            let parsed_modes = parse_modes(&modes)?;
+            meta_cmd::run_hunt_meta(
+                compiler,
+                std_store,
+                blood_cc,
+                seed,
+                count,
+                &source,
+                corpus_dir,
+                max_corpus,
+                workers,
+                &parsed_modes,
+                two_pkg,
+                timeout,
+                blood_jobs,
+                out,
+                resume,
+            )?;
+        }
+        Command::HuntBlowup {
+            compiler,
+            std_store,
+            blood_cc,
+            families,
+            build_ir,
+            timeout,
+            rss_limit_mb,
+            time_limit_ms,
+            blood_jobs,
+            out,
+        } => {
+            blowup::run_hunt_blowup(
+                compiler,
+                std_store,
+                blood_cc,
+                families,
+                build_ir,
+                timeout,
+                rss_limit_mb,
+                time_limit_ms,
+                blood_jobs,
+                out,
+            )?;
+        }
     }
     Ok(())
 }
@@ -671,8 +804,8 @@ fn run_verify_gen(
         diag_hist: BTreeMap::new(),
     });
 
-    // `conc-pool` uses `PoolTasks`, which requires native execution instead of VM.
-    let probe_mode = if camp == Campaign::ConcPool {
+    // `conc-pool` and `ortho-conc` use `PoolTasks`, which requires native execution instead of VM.
+    let probe_mode = if matches!(camp, Campaign::ConcPool | Campaign::OrthoConc) {
         OracleMode::LlvmDev
     } else {
         OracleMode::Vm

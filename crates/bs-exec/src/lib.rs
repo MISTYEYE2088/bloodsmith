@@ -24,6 +24,10 @@ pub enum OracleMode {
     ScrubDev,
     ScrubRel,
     Ubsan,
+    /// Emit host LLVM IR (`blood build --emit ir`) and verify every `.ll` shard with `opt -passes=verify`.
+    LlvmIrVerify,
+    /// Cross-target 32-bit WASM IR lowering (`--target wasm32-unknown-unknown --emit ir`) + `opt -passes=verify`.
+    Wasm32,
 }
 
 impl OracleMode {
@@ -40,6 +44,8 @@ impl OracleMode {
             Self::ScrubDev => "scrub-dev",
             Self::ScrubRel => "scrub-rel",
             Self::Ubsan => "ubsan",
+            Self::LlvmIrVerify => "llvm-ir",
+            Self::Wasm32 => "wasm32",
         }
     }
 
@@ -49,11 +55,17 @@ impl OracleMode {
             Self::LlvmDev | Self::X64 | Self::AsanDev | Self::ScrubDev | Self::Ubsan => "native",
             Self::LlvmRel | Self::AsanRel | Self::ScrubRel => "release",
             Self::Guard | Self::GuardUnderflow => "guarded",
+            Self::LlvmIrVerify => "llvm-ir",
+            Self::Wasm32 => "wasm32",
         }
     }
 
     pub fn is_sanitizer(self) -> bool {
         matches!(self, Self::AsanDev | Self::AsanRel | Self::Ubsan)
+    }
+
+    pub fn is_ir_only(self) -> bool {
+        matches!(self, Self::LlvmIrVerify | Self::Wasm32)
     }
 
     pub fn parse(s: &str) -> Result<Self> {
@@ -69,6 +81,8 @@ impl OracleMode {
             "scrub-dev" | "scrub" => Ok(Self::ScrubDev),
             "scrub-rel" => Ok(Self::ScrubRel),
             "ubsan" => Ok(Self::Ubsan),
+            "llvm-ir" | "ir" => Ok(Self::LlvmIrVerify),
+            "wasm32" | "wasm" => Ok(Self::Wasm32),
             other => anyhow::bail!("unknown oracle mode: '{other}'"),
         }
     }
@@ -86,6 +100,10 @@ pub enum Outcome {
     Crash { detail: String },
     Gap { detail: String },
     Refused { reason: String },
+    /// LLVM IR shards emitted and verified cleanly by `opt -passes=verify`.
+    IrVerified { shards: usize },
+    /// Emitted LLVM IR failed `opt -passes=verify` validation!
+    InvalidIr { detail: String },
     Missing,
 }
 
@@ -100,6 +118,8 @@ impl Outcome {
             Self::Crash { .. } => "crash",
             Self::Gap { .. } => "gap",
             Self::Refused { .. } => "refused",
+            Self::IrVerified { .. } => "ir_verified",
+            Self::InvalidIr { .. } => "invalid_ir",
             Self::Missing => "missing",
         }
     }
@@ -116,6 +136,8 @@ impl Outcome {
             Self::Crash { detail } => format!("crash({})", first_line(detail)),
             Self::Gap { detail } => format!("gap({})", first_line(detail)),
             Self::Refused { reason } => format!("refused({})", first_line(reason)),
+            Self::IrVerified { shards } => format!("ir_verified({shards}_shards)"),
+            Self::InvalidIr { detail } => format!("INVALID_IR({})", first_line(detail)),
             Self::Missing => "missing".to_string(),
         }
     }
@@ -144,6 +166,12 @@ pub enum FindingKind {
     PropertyAssertionFailed,
     /// Compiler emitted invalid LLVM IR rejected by `opt -passes=verify`.
     InvalidLlvmIr,
+    /// Equivalence-preserving metamorphic transform flipped `blood check` accept -> reject.
+    MetamorphicCheckFlip,
+    /// Equivalence-preserving metamorphic transform changed the runtime checksum.
+    MetamorphicValueFlip,
+    /// Super-quadratic compiler wall-time or memory (RSS) blowup across scaling parameter N.
+    ComplexityBlowup,
     /// Unexpected timeout on a guaranteed-terminating generated program.
     Timeout,
 }
@@ -177,6 +205,10 @@ pub struct CheckResult {
     pub diagnostics: Vec<String>,
     pub raw_stdout: String,
     pub raw_stderr: String,
+    #[serde(default)]
+    pub elapsed_ms: u128,
+    #[serde(default)]
+    pub peak_rss_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -201,6 +233,8 @@ struct CheckJsonAny {
     error: String,
     #[serde(default)]
     why: String,
+    #[serde(default)]
+    peak_rss_bytes: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -285,6 +319,36 @@ impl Runner {
         Ok(())
     }
 
+    /// Write a 2-package Blood workspace (`lib_pkg` + `app_pkg` depending on `lib_pkg`) for
+    /// cross-package metamorphic testing (`#12558` class).
+    pub fn write_two_package_workspace(
+        root: &Path,
+        lib_name: &str,
+        lib_src: &str,
+        app_name: &str,
+        app_src: &str,
+    ) -> Result<()> {
+        let lib_dir = root.join("lib_pkg").join("src");
+        let app_dir = root.join("app_pkg").join("src");
+        fs::create_dir_all(&lib_dir)?;
+        fs::create_dir_all(&app_dir)?;
+        fs::write(
+            root.join("workspace.blood"),
+            "Workspace { members: [\"lib_pkg\", \"app_pkg\"] }\n",
+        )?;
+        fs::write(
+            root.join("lib_pkg").join("package.blood"),
+            format!("Package {{ name: \"{lib_name}\" }}\n"),
+        )?;
+        fs::write(lib_dir.join("main.blood"), lib_src)?;
+        fs::write(
+            root.join("app_pkg").join("package.blood"),
+            format!("Package {{ name: \"{app_name}\", deps: [Dep {{ name: \"{lib_name}\" }}] }}\n"),
+        )?;
+        fs::write(app_dir.join("main.blood"), app_src)?;
+        Ok(())
+    }
+
     fn base_cmd_opts(
         &self,
         workdir: &Path,
@@ -343,6 +407,7 @@ impl Runner {
         let mut cmd = self.base_cmd(workdir, db, &[], all_errors);
         cmd.arg("check");
         let out = run_with_timeout(cmd, Duration::from_secs(wall_sec.max(5)))?;
+        let proc_rss_bytes = out.peak_rss_kb.saturating_mul(1024);
         if out.timed_out {
             return Ok(CheckResult {
                 ok: false,
@@ -351,6 +416,8 @@ impl Runner {
                 diagnostics: vec!["blood check timed out".to_string()],
                 raw_stdout: out.stdout,
                 raw_stderr: out.stderr,
+                elapsed_ms: out.elapsed_ms,
+                peak_rss_bytes: proc_rss_bytes,
             });
         }
         if let Some(parsed) = parse_last_json::<CheckJsonAny>(&out.stdout) {
@@ -383,6 +450,8 @@ impl Runner {
                 diagnostics: diags,
                 raw_stdout: out.stdout,
                 raw_stderr: out.stderr,
+                elapsed_ms: out.elapsed_ms,
+                peak_rss_bytes: parsed.peak_rss_bytes.max(proc_rss_bytes),
             });
         }
         Ok(CheckResult {
@@ -396,6 +465,8 @@ impl Runner {
             )],
             raw_stdout: out.stdout,
             raw_stderr: out.stderr,
+            elapsed_ms: out.elapsed_ms,
+            peak_rss_bytes: proc_rss_bytes,
         })
     }
 
@@ -420,6 +491,9 @@ impl Runner {
         disable_verdict_cache: bool,
         x64_fresh: bool,
     ) -> Result<ModeRun> {
+        if mode.is_ir_only() {
+            return self.run_ir_verify_mode(workdir, db, mode, slot_count);
+        }
         let mut extra_env: Vec<(&str, &str)> = Vec::new();
         match mode {
             OracleMode::Vm => {}
@@ -451,6 +525,7 @@ impl Runner {
             OracleMode::Ubsan => {
                 extra_env.push(("BLOOD_RT_SCRUB", "1"));
             }
+            OracleMode::LlvmIrVerify | OracleMode::Wasm32 => unreachable!(),
         }
 
         let per_test = self.cfg.timeout_sec.clamp(2, 600);
@@ -482,6 +557,7 @@ impl Runner {
             OracleMode::Ubsan => {
                 cmd.args(["--engine", "native", "--ubsan"]);
             }
+            OracleMode::LlvmIrVerify | OracleMode::Wasm32 => unreachable!(),
         }
         cmd.args(["--timeout", &per_test.to_string()]);
 
@@ -587,6 +663,197 @@ impl Runner {
             parse_error: None,
             outcomes,
             raw_details,
+            stderr: out.stderr,
+        })
+    }
+
+    /// Emit LLVM IR (`--emit ir`, host or `--target wasm32-unknown-unknown`) and run
+    /// `/usr/bin/opt -passes=verify -disable-output` on every emitted `.ll` shard!
+    fn run_ir_verify_mode(
+        &self,
+        workdir: &Path,
+        db: &Path,
+        mode: OracleMode,
+        slot_count: usize,
+    ) -> Result<ModeRun> {
+        // Prepare an isolated copy with a synthetic `pub fn main() -> u8` entry if the package
+        // does not already define `fn main(`.
+        let main_path = workdir.join("src").join("main.blood");
+        let orig_src = fs::read_to_string(&main_path).unwrap_or_default();
+        let ns = orig_src
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("namespace "))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| "bsfuzz".to_string());
+
+        let ir_tmp = TempDir::new().context("ir verify temp dir")?;
+        let ir_pkg = ir_tmp.path().join("pkg");
+        let ir_db = ir_tmp.path().join("db");
+        let ir_out = ir_tmp.path().join("ir_shards");
+        let mut src_for_ir = orig_src.clone();
+        if !src_for_ir.contains("fn main(") {
+            let mut calls = String::new();
+            for s in 0..slot_count {
+                if src_for_ir.contains(&format!("fn case_{s}(")) {
+                    calls.push_str(&format!("    h = h ^ case_{s}()\n"));
+                }
+            }
+            if calls.is_empty() {
+                calls.push_str("    h = 0u64\n");
+            }
+            src_for_ir.push_str(&format!(
+                "\npub fn main() -> u8 {{\n    let h: u64 = 0u64\n{calls}    if h == 0u64 {{ 0u8 }} else {{ 1u8 }}\n}}\n"
+            ));
+        }
+        let pkg_name = fs::read_to_string(workdir.join("package.blood"))
+            .ok()
+            .and_then(|s| s.split('"').nth(1).map(|x| x.to_string()))
+            .unwrap_or_else(|| "bsfuzz".to_string());
+        Self::write_package(&ir_pkg, &pkg_name, &src_for_ir)?;
+        let _ = db; // Use fresh `ir_db` so synthetic `main` never perturbs caller's `db`.
+
+        let entry_sym = format!("{ns}.main");
+        let mut cmd = Command::new(&self.cfg.compiler);
+        cmd.current_dir(&ir_pkg);
+        for key in ["BLOOD_DEV_BACKEND", "BLOOD_DB", "BLOOD_NO_VERDICT_CACHE"] {
+            cmd.env_remove(key);
+        }
+        cmd.env("LC_ALL", "C.UTF-8");
+        cmd.env("BLOOD_BACKTRACE", "1");
+        cmd.env("BLOOD_JOBS", self.cfg.jobs.max(1).to_string());
+        if let Some(std_store) = &self.cfg.std_store {
+            cmd.env("BLOOD_STD_STORE", std_store);
+        }
+        if let Some(cc) = &self.cfg.blood_cc {
+            cmd.env("BLOOD_CC", cc);
+        }
+        cmd.arg("--db").arg(&ir_db).arg("build");
+        if mode == OracleMode::Wasm32 {
+            cmd.args(["--target", "wasm32-unknown-unknown"]);
+        }
+        cmd.args(["--emit", "ir", &entry_sym, "-o"])
+            .arg(&ir_out)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let wall = (self.cfg.timeout_sec + 35).max(30);
+        let out = run_with_timeout(cmd, Duration::from_secs(wall))?;
+        if out.timed_out {
+            return Ok(ModeRun {
+                mode,
+                exit_code: None,
+                timed_out: true,
+                parse_error: None,
+                outcomes: vec![Outcome::Timeout; slot_count],
+                raw_details: vec![format!("emit-ir timed out after {wall}s"); slot_count],
+                stderr: out.stderr,
+            });
+        }
+
+        let combined = format!("{}\n{}", out.stderr, out.stdout);
+        if out.exit_code != Some(0) {
+            let outcome = if combined.contains("blood trap:")
+                || combined.contains("panic")
+                || combined.contains("ICE")
+                || out.exit_code.is_none()
+                || looks_like_memory_safety_crash(&out.stderr, &out.stdout)
+            {
+                Outcome::Crash {
+                    detail: format!("emit-ir failed (exit={:?}): {}", out.exit_code, combined.trim()),
+                }
+            } else if mode == OracleMode::Wasm32
+                && (combined.contains("unsupported on wasm")
+                    || combined.contains("not available on wasm")
+                    || combined.contains("target"))
+            {
+                Outcome::Refused {
+                    reason: first_line(&combined),
+                }
+            } else {
+                Outcome::Crash {
+                    detail: format!("emit-ir error (exit={:?}): {}", out.exit_code, combined.trim()),
+                }
+            };
+            return Ok(ModeRun {
+                mode,
+                exit_code: out.exit_code,
+                timed_out: false,
+                parse_error: None,
+                outcomes: vec![outcome; slot_count],
+                raw_details: vec![combined; slot_count],
+                stderr: out.stderr,
+            });
+        }
+
+        // Collect all emitted `.ll` shards and verify each with `/usr/bin/opt -passes=verify -disable-output`.
+        let mut ll_files = Vec::new();
+        if ir_out.is_file() {
+            ll_files.push(ir_out.clone());
+        } else if ir_out.is_dir() {
+            if let Ok(rd) = fs::read_dir(&ir_out) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("ll") {
+                        ll_files.push(p);
+                    }
+                }
+            }
+        }
+        ll_files.sort();
+        if ll_files.is_empty() {
+            return Ok(ModeRun {
+                mode,
+                exit_code: out.exit_code,
+                timed_out: false,
+                parse_error: None,
+                outcomes: vec![
+                    Outcome::Crash {
+                        detail: format!("emit-ir produced 0 .ll files: {}", combined.trim()),
+                    };
+                    slot_count
+                ],
+                raw_details: vec![combined; slot_count],
+                stderr: out.stderr,
+            });
+        }
+
+        let opt_bin = if Path::new("/usr/bin/opt").is_file() {
+            "/usr/bin/opt"
+        } else {
+            "opt"
+        };
+        for ll in &ll_files {
+            let mut vcmd = Command::new(opt_bin);
+            vcmd.args(["-passes=verify", "-disable-output"])
+                .arg(ll)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let vout = run_with_timeout(vcmd, Duration::from_secs(20))?;
+            if vout.exit_code != Some(0) {
+                let detail = format!(
+                    "opt -passes=verify failed on {}: {}",
+                    ll.file_name().and_then(|s| s.to_str()).unwrap_or("shard.ll"),
+                    vout.stderr.trim()
+                );
+                return Ok(ModeRun {
+                    mode,
+                    exit_code: vout.exit_code,
+                    timed_out: vout.timed_out,
+                    parse_error: None,
+                    outcomes: vec![Outcome::InvalidIr { detail: detail.clone() }; slot_count],
+                    raw_details: vec![detail; slot_count],
+                    stderr: vout.stderr,
+                });
+            }
+        }
+
+        Ok(ModeRun {
+            mode,
+            exit_code: Some(0),
+            timed_out: false,
+            parse_error: None,
+            outcomes: vec![Outcome::IrVerified { shards: ll_files.len() }; slot_count],
+            raw_details: vec![format!("verified {} .ll shards", ll_files.len()); slot_count],
             stderr: out.stderr,
         })
     }
@@ -718,6 +985,15 @@ pub fn analyze_slot(runs: &[ModeRun], slot: usize) -> Option<(FindingKind, Strin
             ));
         }
     }
+    // Priority 1b: Invalid LLVM IR rejected by `opt -passes=verify`!
+    for r in runs {
+        if let Outcome::InvalidIr { detail } = &r.outcomes[slot] {
+            return Some((
+                FindingKind::InvalidLlvmIr,
+                format!("invalid_ir:{}:{}", r.mode.name(), first_line(detail)),
+            ));
+        }
+    }
     // Priority 2: Any crash!
     for r in runs {
         if let Outcome::Crash { detail } = &r.outcomes[slot] {
@@ -727,10 +1003,14 @@ pub fn analyze_slot(runs: &[ModeRun], slot: usize) -> Option<(FindingKind, Strin
             ));
         }
     }
-    // Priority 3: Cross-backend value/trap divergence (including scrub-vs-vm UAF read!).
-    if runs.len() >= 2 {
-        let first = &runs[0].outcomes[slot];
-        for other in &runs[1..] {
+    // Priority 3: Cross-backend value/trap divergence (ignoring IR-only `IrVerified` modes!).
+    let exec_runs: Vec<&ModeRun> = runs
+        .iter()
+        .filter(|r| !matches!(r.outcomes[slot], Outcome::IrVerified { .. }))
+        .collect();
+    if exec_runs.len() >= 2 {
+        let first = &exec_runs[0].outcomes[slot];
+        for other in &exec_runs[1..] {
             let cur = &other.outcomes[slot];
             // Ignore intentional harness-only engine policy refusals (e.g. VM-only Deterministic fibers
             // refusing `--engine native` with "use --engine vm", or PoolTasks refusing `--engine vm`).
@@ -739,6 +1019,7 @@ pub fn analyze_slot(runs: &[ModeRun], slot: usize) -> Option<(FindingKind, Strin
                     reason.contains("use --engine vm")
                         || reason.contains("requires native")
                         || reason.contains("refuses it")
+                        || reason.contains("unsupported on wasm")
                 }
                 _ => false,
             };
@@ -749,7 +1030,7 @@ pub fn analyze_slot(runs: &[ModeRun], slot: usize) -> Option<(FindingKind, Strin
                 // If scrub/guard/asan returned a DIFFERENT value than vm/llvm, that strongly signals
                 // reading freed 0xDD-scrubbed memory or uninitialized/dangling memory!
                 let scrub_diff = matches!(
-                    (runs[0].mode, other.mode),
+                    (exec_runs[0].mode, other.mode),
                     (OracleMode::Vm, OracleMode::ScrubDev | OracleMode::ScrubRel | OracleMode::AsanDev | OracleMode::AsanRel | OracleMode::Guard | OracleMode::GuardUnderflow)
                         | (OracleMode::ScrubDev | OracleMode::ScrubRel | OracleMode::AsanDev | OracleMode::AsanRel | OracleMode::Guard | OracleMode::GuardUnderflow, OracleMode::Vm)
                 ) && matches!(first, Outcome::Value { .. })
@@ -763,7 +1044,7 @@ pub fn analyze_slot(runs: &[ModeRun], slot: usize) -> Option<(FindingKind, Strin
                     kind,
                     format!(
                         "{}_vs_{}:{}_vs_{}",
-                        runs[0].mode.name(),
+                        exec_runs[0].mode.name(),
                         other.mode.name(),
                         first.tag(),
                         cur.tag()
@@ -773,11 +1054,13 @@ pub fn analyze_slot(runs: &[ModeRun], slot: usize) -> Option<(FindingKind, Strin
         }
     }
     // Priority 4: Unanimous internal property assertion failure (not the outer `== 0u64` harness).
-    if let Outcome::Failed { detail } = &runs[0].outcomes[slot] {
-        return Some((
-            FindingKind::PropertyAssertionFailed,
-            format!("prop_fail:{}:{}", runs[0].mode.name(), first_line(detail)),
-        ));
+    if let Some(first_exec) = exec_runs.first() {
+        if let Outcome::Failed { detail } = &first_exec.outcomes[slot] {
+            return Some((
+                FindingKind::PropertyAssertionFailed,
+                format!("prop_fail:{}:{}", first_exec.mode.name(), first_line(detail)),
+            ));
+        }
     }
     // Priority 5: Any timeout on a terminating program.
     for r in runs {
@@ -1051,10 +1334,34 @@ struct CmdOut {
     timed_out: bool,
     stdout: String,
     stderr: String,
+    elapsed_ms: u128,
+    peak_rss_kb: u64,
+}
+
+/// Read peak RSS (`VmHWM:` or `VmRSS:` in KiB) from Linux `/proc/<pid>/status`.
+fn read_proc_rss_kb(pid: u32) -> u64 {
+    let Ok(text) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return 0;
+    };
+    let mut hwm = 0u64;
+    let mut rss = 0u64;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            if let Some(val) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                hwm = val;
+            }
+        } else if let Some(rest) = line.strip_prefix("VmRSS:") {
+            if let Some(val) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                rss = val;
+            }
+        }
+    }
+    hwm.max(rss)
 }
 
 fn run_with_timeout(mut cmd: Command, limit: Duration) -> Result<CmdOut> {
     let mut child = cmd.spawn().context("spawn blood command")?;
+    let pid = child.id();
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
 
@@ -1075,7 +1382,9 @@ fn run_with_timeout(mut cmd: Command, limit: Duration) -> Result<CmdOut> {
 
     let start = Instant::now();
     let mut timed_out = false;
+    let mut peak_rss_kb = 0u64;
     let status = loop {
+        peak_rss_kb = peak_rss_kb.max(read_proc_rss_kb(pid));
         if let Some(st) = child.try_wait()? {
             break Some(st);
         }
@@ -1088,6 +1397,7 @@ fn run_with_timeout(mut cmd: Command, limit: Duration) -> Result<CmdOut> {
         std::thread::sleep(Duration::from_millis(15));
     };
 
+    let elapsed_ms = start.elapsed().as_millis();
     let stdout = out_handle.join().unwrap_or_default();
     let stderr = err_handle.join().unwrap_or_default();
     Ok(CmdOut {
@@ -1095,6 +1405,8 @@ fn run_with_timeout(mut cmd: Command, limit: Duration) -> Result<CmdOut> {
         timed_out,
         stdout,
         stderr,
+        elapsed_ms,
+        peak_rss_kb,
     })
 }
 
