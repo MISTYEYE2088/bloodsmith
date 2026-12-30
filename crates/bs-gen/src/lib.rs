@@ -1,26 +1,47 @@
 //! Scope- and ownership-aware random Blood program generators.
 
-use bs_ast::Program;
+pub mod abi_diff;
+pub mod prover;
+pub mod soundness;
+
+use bs_ast::CaseUnit;
+use serde::{Deserialize, Serialize};
 
 /// Fuzzing campaign selector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Campaign {
+    /// Campaign A: Adversarial & compositional safe-Blood ownership soundness hunter.
     Soundness,
+    /// Campaign B: BIR numeric prover & checked arithmetic / bounds / contract hunter.
     Prover,
+    /// Campaign C: Csmith-style random type-DAG, layout, niche, f16/f64, ABI & const parity hunter.
     AbiDiff,
-    EffectsConc,
-    EmiInc,
+    /// Combined mix rotating across all implemented campaigns.
+    Mixed,
 }
 
-/// Generate a placeholder program for wiring smoke tests.
-pub fn generate_seed(campaign: Campaign, seed: u64) -> Program {
-    let source = format!(
-        "namespace bs_seed_{seed}\n\npub fn case_0() -> u64 {{\n    {seed}u64\n}}\n\ntest \"t_0\" {{\n    assert case_0() == {seed}u64\n}}\n"
-    );
-    let _ = campaign;
-    Program {
-        namespace: format!("bs_seed_{seed}"),
-        seed,
-        source,
+impl Campaign {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Soundness => "soundness",
+            Self::Prover => "prover",
+            Self::AbiDiff => "abi-diff",
+            Self::Mixed => "mixed",
+        }
+    }
+}
+
+/// Deterministically generate a single `CaseUnit` for `(campaign, seed)`.
+pub fn generate_case(campaign: Campaign, seed: u64) -> CaseUnit {
+    match campaign {
+        Campaign::Soundness => soundness::generate_soundness_case(seed),
+        Campaign::Prover => prover::generate_prover_case(seed),
+        Campaign::AbiDiff => abi_diff::generate_abi_diff_case(seed),
+        Campaign::Mixed => match seed % 3 {
+            0 => soundness::generate_soundness_case(seed),
+            1 => prover::generate_prover_case(seed),
+            _ => abi_diff::generate_abi_diff_case(seed),
+        },
     }
 }
