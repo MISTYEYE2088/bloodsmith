@@ -7,10 +7,12 @@ use bs_exec::{
 use bs_gen::{generate_case, Campaign};
 use bs_reduce::reduce_case;
 use clap::{Parser, Subcommand, ValueEnum};
+use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Instant;
 use tempfile::TempDir;
 
@@ -19,6 +21,7 @@ enum CliCampaign {
     Soundness,
     Prover,
     AbiDiff,
+    SimdClosure,
     Mixed,
 }
 
@@ -28,6 +31,7 @@ impl From<CliCampaign> for Campaign {
             CliCampaign::Soundness => Campaign::Soundness,
             CliCampaign::Prover => Campaign::Prover,
             CliCampaign::AbiDiff => Campaign::AbiDiff,
+            CliCampaign::SimdClosure => Campaign::SimdClosure,
             CliCampaign::Mixed => Campaign::Mixed,
         }
     }
@@ -49,7 +53,7 @@ enum Command {
         #[arg(long, default_value_t = 1)]
         seed: u64,
     },
-    /// Run a batched multi-oracle bug hunting sweep.
+    /// Run a batched, multi-core, multi-oracle bug hunting sweep.
     Hunt {
         #[arg(long, value_enum, default_value_t = CliCampaign::Soundness)]
         campaign: CliCampaign,
@@ -65,6 +69,8 @@ enum Command {
         count: u64,
         #[arg(long, default_value_t = 16)]
         batch: usize,
+        #[arg(long, default_value_t = 4)]
+        workers: usize,
         #[arg(long, default_value = "vm,asan-dev,guard-underflow")]
         modes: String,
         #[arg(long, default_value_t = 20)]
@@ -85,6 +91,7 @@ struct HuntSummary {
     campaign: String,
     compiler: String,
     modes: Vec<String>,
+    workers: usize,
     generated: u64,
     check_accepted: u64,
     check_rejected: u64,
@@ -108,6 +115,11 @@ struct SavedFinding {
     repro_dir: String,
 }
 
+struct SharedState {
+    seen_sigs: HashSet<String>,
+    summary: HuntSummary,
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
@@ -123,6 +135,7 @@ fn main() -> Result<()> {
             seed,
             count,
             batch,
+            workers,
             modes,
             timeout,
             blood_jobs,
@@ -148,38 +161,53 @@ fn main() -> Result<()> {
             let runner = Runner::new(cfg);
             let camp: Campaign = campaign.into();
             let batch_size = batch.max(1);
+            let num_workers = workers.max(1);
             let t0 = Instant::now();
-            let mut summary = HuntSummary {
-                campaign: camp.name().to_string(),
-                compiler: compiler.display().to_string(),
-                modes: parsed_modes.iter().map(|m| m.name().to_string()).collect(),
-                generated: count,
-                ..Default::default()
-            };
-            let mut seen_sigs: HashSet<String> = HashSet::new();
+
+            let shared = Mutex::new(SharedState {
+                seen_sigs: HashSet::new(),
+                summary: HuntSummary {
+                    campaign: camp.name().to_string(),
+                    compiler: compiler.display().to_string(),
+                    modes: parsed_modes.iter().map(|m| m.name().to_string()).collect(),
+                    workers: num_workers,
+                    generated: count,
+                    ..Default::default()
+                },
+            });
 
             let seeds: Vec<u64> = (0..count).map(|i| seed.wrapping_add(i)).collect();
-            for chunk in seeds.chunks(batch_size) {
-                let units: Vec<CaseUnit> = chunk.iter().map(|&s| generate_case(camp, s)).collect();
-                process_batch(
-                    &runner,
-                    &units,
-                    &parsed_modes,
-                    &out,
-                    max_reduce_calls,
-                    !no_reduce,
-                    &mut seen_sigs,
-                    &mut summary,
-                )?;
-            }
-            summary.elapsed_ms = t0.elapsed().as_millis();
-            println!("{}", serde_json::to_string_pretty(&summary)?);
+            let chunks: Vec<Vec<u64>> = seeds.chunks(batch_size).map(|c| c.to_vec()).collect();
+
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(num_workers)
+                .build()
+                .context("build rayon thread pool")?;
+
+            pool.install(|| -> Result<()> {
+                chunks.par_iter().try_for_each(|chunk| -> Result<()> {
+                    let units: Vec<CaseUnit> = chunk.iter().map(|&s| generate_case(camp, s)).collect();
+                    process_batch(
+                        &runner,
+                        &units,
+                        &parsed_modes,
+                        &out,
+                        max_reduce_calls,
+                        !no_reduce,
+                        &shared,
+                    )
+                })
+            })?;
+
+            let mut guard = shared.lock().unwrap();
+            guard.summary.elapsed_ms = t0.elapsed().as_millis();
+            guard.summary.repros.sort_by_key(|r| r.seed);
+            println!("{}", serde_json::to_string_pretty(&guard.summary)?);
         }
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn process_batch(
     runner: &Runner,
     units: &[CaseUnit],
@@ -187,8 +215,7 @@ fn process_batch(
     out_dir: &Path,
     max_reduce_calls: usize,
     do_reduce: bool,
-    seen_sigs: &mut HashSet<String>,
-    summary: &mut HuntSummary,
+    shared: &Mutex<SharedState>,
 ) -> Result<()> {
     if units.is_empty() {
         return Ok(());
@@ -202,7 +229,7 @@ fn process_batch(
     let check = runner.run_check(&workdir, &db, true, runner.config().timeout_sec + 20)?;
     if check.crashed {
         if units.len() == 1 {
-            summary.check_crashed += 1;
+            shared.lock().unwrap().summary.check_crashed += 1;
             let sig = format!(
                 "check_crash:{}",
                 check.diagnostics.first().cloned().unwrap_or_default()
@@ -217,27 +244,25 @@ fn process_batch(
                 out_dir,
                 max_reduce_calls,
                 do_reduce,
-                seen_sigs,
-                summary,
+                shared,
             )?;
             return Ok(());
         }
         let mid = units.len() / 2;
-        process_batch(runner, &units[..mid], modes, out_dir, max_reduce_calls, do_reduce, seen_sigs, summary)?;
-        process_batch(runner, &units[mid..], modes, out_dir, max_reduce_calls, do_reduce, seen_sigs, summary)?;
+        process_batch(runner, &units[..mid], modes, out_dir, max_reduce_calls, do_reduce, shared)?;
+        process_batch(runner, &units[mid..], modes, out_dir, max_reduce_calls, do_reduce, shared)?;
         return Ok(());
     }
 
     if !check.ok {
         if units.len() == 1 {
-            summary.check_rejected += 1;
+            shared.lock().unwrap().summary.check_rejected += 1;
             return Ok(());
         }
-        // Smart batch filtering: drop slots named in `--all-errors` diagnostics and keep accepted slots!
         let rejected = extract_rejected_slots(&check.diagnostics, units.len());
         if !rejected.is_empty() && rejected.len() < units.len() {
             let rej_set: HashSet<usize> = rejected.into_iter().collect();
-            summary.check_rejected += rej_set.len() as u64;
+            shared.lock().unwrap().summary.check_rejected += rej_set.len() as u64;
             let survivors: Vec<CaseUnit> = units
                 .iter()
                 .enumerate()
@@ -250,37 +275,32 @@ fn process_batch(
                 out_dir,
                 max_reduce_calls,
                 do_reduce,
-                seen_sigs,
-                summary,
+                shared,
             );
         }
-        // Fallback: binary search if diagnostics didn't map cleanly or all slots failed.
         let mid = units.len() / 2;
-        process_batch(runner, &units[..mid], modes, out_dir, max_reduce_calls, do_reduce, seen_sigs, summary)?;
-        process_batch(runner, &units[mid..], modes, out_dir, max_reduce_calls, do_reduce, seen_sigs, summary)?;
+        process_batch(runner, &units[..mid], modes, out_dir, max_reduce_calls, do_reduce, shared)?;
+        process_batch(runner, &units[mid..], modes, out_dir, max_reduce_calls, do_reduce, shared)?;
         return Ok(());
     }
 
-    // Whole batch passed `blood check`! Execute every oracle mode once across the batch.
-    summary.check_accepted += units.len() as u64;
+    shared.lock().unwrap().summary.check_accepted += units.len() as u64;
     let mut runs = Vec::with_capacity(modes.len());
     for &m in modes {
         runs.push(runner.run_mode(&workdir, &db, m, units.len())?);
     }
 
-    // If a whole-batch crash/timeout occurred, bisect down to the offending seed(s).
     let whole_batch_infra = runs.iter().any(|r| r.timed_out || r.parse_error.is_some());
     if whole_batch_infra && units.len() > 1 {
-        summary.check_accepted -= units.len() as u64;
+        shared.lock().unwrap().summary.check_accepted -= units.len() as u64;
         let mid = units.len() / 2;
-        process_batch(runner, &units[..mid], modes, out_dir, max_reduce_calls, do_reduce, seen_sigs, summary)?;
-        process_batch(runner, &units[mid..], modes, out_dir, max_reduce_calls, do_reduce, seen_sigs, summary)?;
+        process_batch(runner, &units[..mid], modes, out_dir, max_reduce_calls, do_reduce, shared)?;
+        process_batch(runner, &units[mid..], modes, out_dir, max_reduce_calls, do_reduce, shared)?;
         return Ok(());
     }
 
     for (slot, unit) in units.iter().enumerate() {
         if let Some((kind, sig)) = analyze_slot(&runs, slot) {
-            // Confirm in isolation before saving/shrinking!
             let isolated_src = unit.render_standalone();
             let (iso_ck, iso_runs) = runner.evaluate_single(&isolated_src, modes)?;
             if iso_ck.crashed {
@@ -294,8 +314,7 @@ fn process_batch(
                     out_dir,
                     max_reduce_calls,
                     do_reduce,
-                    seen_sigs,
-                    summary,
+                    shared,
                 )?;
             } else if iso_ck.ok {
                 if let Some((ikind, isig)) = analyze_slot(&iso_runs, 0) {
@@ -309,11 +328,9 @@ fn process_batch(
                         out_dir,
                         max_reduce_calls,
                         do_reduce,
-                        seen_sigs,
-                        summary,
+                        shared,
                     )?;
                 } else {
-                    // Batch-only divergence: still record raw batch finding!
                     let bsig = format!("batch_only:{sig}");
                     record_finding(
                         runner,
@@ -325,13 +342,12 @@ fn process_batch(
                         out_dir,
                         0,
                         false,
-                        seen_sigs,
-                        summary,
+                        shared,
                     )?;
                 }
             }
         } else {
-            summary.executed_ok += 1;
+            shared.lock().unwrap().summary.executed_ok += 1;
         }
     }
     Ok(())
@@ -348,15 +364,17 @@ fn record_finding(
     out_dir: &Path,
     max_reduce_calls: usize,
     do_reduce: bool,
-    seen_sigs: &mut HashSet<String>,
-    summary: &mut HuntSummary,
+    shared: &Mutex<SharedState>,
 ) -> Result<()> {
-    summary.findings_total += 1;
     let dedup_key = format!("{:?}|{sig}|{}", kind, unit.tags.join("+"));
-    if !seen_sigs.insert(dedup_key) {
-        return Ok(());
+    {
+        let mut guard = shared.lock().unwrap();
+        guard.summary.findings_total += 1;
+        if !guard.seen_sigs.insert(dedup_key) {
+            return Ok(());
+        }
+        guard.summary.findings_unique += 1;
     }
-    summary.findings_unique += 1;
 
     let (final_src, orig_lines, red_lines) = if do_reduce && max_reduce_calls > 0 {
         let out = reduce_case(runner, unit, modes, &kind, sig, max_reduce_calls)?;
@@ -410,7 +428,7 @@ fn record_finding(
         saved.reduced_lines,
         saved.repro_dir
     );
-    summary.repros.push(saved);
+    shared.lock().unwrap().summary.repros.push(saved);
     Ok(())
 }
 

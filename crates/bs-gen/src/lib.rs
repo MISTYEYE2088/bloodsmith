@@ -1,6 +1,7 @@
 //! Scope- and ownership-aware random Blood program generators.
 
 pub mod abi_diff;
+pub mod deep_simd_closure;
 pub mod prover;
 pub mod soundness;
 
@@ -17,6 +18,8 @@ pub enum Campaign {
     Prover,
     /// Campaign C: Csmith-style random type-DAG, layout, niche, f16/f64, ABI & const parity hunter.
     AbiDiff,
+    /// Campaign D: SIMD (`std.simd.*`), `f16` edge bits, nested `@inline` closures & `?`/`try`/`catch`.
+    SimdClosure,
     /// Combined mix rotating across all implemented campaigns.
     Mixed,
 }
@@ -27,6 +30,7 @@ impl Campaign {
             Self::Soundness => "soundness",
             Self::Prover => "prover",
             Self::AbiDiff => "abi-diff",
+            Self::SimdClosure => "simd-closure",
             Self::Mixed => "mixed",
         }
     }
@@ -38,10 +42,12 @@ pub fn generate_case(campaign: Campaign, seed: u64) -> CaseUnit {
         Campaign::Soundness => soundness::generate_soundness_case(seed),
         Campaign::Prover => prover::generate_prover_case(seed),
         Campaign::AbiDiff => abi_diff::generate_abi_diff_case(seed),
-        Campaign::Mixed => match seed % 3 {
+        Campaign::SimdClosure => deep_simd_closure::generate_simd_closure_case(seed),
+        Campaign::Mixed => match seed % 4 {
             0 => soundness::generate_soundness_case(seed),
             1 => prover::generate_prover_case(seed),
-            _ => abi_diff::generate_abi_diff_case(seed),
+            2 => abi_diff::generate_abi_diff_case(seed),
+            _ => deep_simd_closure::generate_simd_closure_case(seed),
         },
     }
 }

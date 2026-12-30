@@ -944,7 +944,7 @@ fn emit_inline_closure_aliasing(
         _ => {
             // `@inline` closure that `fail`s through a callback forwarding `fails E` with a live `defer`!
             decls.push(format!(
-                "@inline fn {{FP}}_{p}_apply<E>(f: (u64) -> u64 fails E) -> u64 fails E {{\n\
+                "@inline fn {{FP}}_{p}_apply(f: (u64) -> u64 fails E) -> u64 fails E {{\n\
                      let tmp: str = bs_heap_str(7171u64)\n\
                      let res: u64 = f(tmp.len())?\n\
                      bs_mix(res, bs_hash_str(tmp))\n\
