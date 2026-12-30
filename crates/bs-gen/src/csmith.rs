@@ -751,14 +751,13 @@ fn gen_stmt(
             )
         }
         4 => {
-            // Array indexing + inclusive/open slicing + side-effecting index!
+            // Array indexing + inclusive/open slicing (scoped so slice borrow ends before later writes)!
             let idx_e = gen_expr(ctx, IntTy::U64, 2);
             let val_e = gen_expr(ctx, IntTy::U64, 2);
             let slv = ctx.fresh("sl");
             format!(
                 "arr[({idx_e}) % 4u64] = {val_e}\n\
-                 let {slv}: [u64] = arr[0u64..=(acc % 4u64)]\n\
-                 acc = bs_mix(acc, bs_hash_u64s({slv}))"
+                 acc = bs_mix(acc, {{ let {slv}: [u64] = arr[0u64..=(acc % 4u64)]; bs_hash_u64s({slv}) }})"
             )
         }
         5 => {
@@ -794,10 +793,12 @@ fn gen_stmt(
             let g1 = gen_expr(ctx, IntTy::U64, 2);
             let g2 = gen_expr(ctx, IntTy::U64, 2);
             let g3 = gen_expr(ctx, IntTy::U64, 2);
+            let v1_one = format!("1{}", e_t1.name());
+            let v1_zero = format!("0{}", e_t1.name());
             format!(
                 "acc = bs_mix(acc, match ch {{\n\
                      .Zero => {g1}\n\
-                     .One({v1}) if ({v1_u64} & 1u64) == 0u64 => {v1_u64} ^ {g2}\n\
+                     .One({v1}) if ({v1} & {v1_one}) == {v1_zero} => {v1_u64} ^ {g2}\n\
                      .One({v1}) => ({v1_u64}).wrapping_mul(31u64)\n\
                      .Two {{ a: {v2}, b: true }} => {v2_u64} ^ 0x1234u64\n\
                      .Two {{ a: {v2}, b: false }} => {v2_u64} ^ 0x5678u64\n\

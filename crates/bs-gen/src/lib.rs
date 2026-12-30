@@ -3,6 +3,8 @@
 pub mod abi_diff;
 pub mod csmith;
 pub mod deep_simd_closure;
+pub mod derive_roundtrip;
+pub mod incremental;
 pub mod own_graph;
 pub mod prover;
 pub mod soundness;
@@ -26,7 +28,9 @@ pub enum Campaign {
     Csmith,
     /// Campaign F: Deep folded sub-place ownership & collection (`Map`/`OrderedMap`/`SoA`/`Bytes`) churn.
     OwnGraph,
-    /// Combined mix rotating across all implemented campaigns.
+    /// Campaign G: `@derive(std.Json, bind.Pack, Eq, Ord, Hash, Default, Show)` roundtrip & algebraic laws.
+    DeriveRoundtrip,
+    /// Combined mix rotating across all single-file campaigns.
     Mixed,
 }
 
@@ -39,6 +43,7 @@ impl Campaign {
             Self::SimdClosure => "simd-closure",
             Self::Csmith => "csmith",
             Self::OwnGraph => "own-graph",
+            Self::DeriveRoundtrip => "derive-roundtrip",
             Self::Mixed => "mixed",
         }
     }
@@ -53,13 +58,15 @@ pub fn generate_case(campaign: Campaign, seed: u64) -> CaseUnit {
         Campaign::SimdClosure => deep_simd_closure::generate_simd_closure_case(seed),
         Campaign::Csmith => csmith::generate_csmith_case(seed),
         Campaign::OwnGraph => own_graph::generate_own_graph_case(seed),
-        Campaign::Mixed => match seed % 6 {
+        Campaign::DeriveRoundtrip => derive_roundtrip::generate_derive_roundtrip_case(seed),
+        Campaign::Mixed => match seed % 7 {
             0 => soundness::generate_soundness_case(seed),
             1 => prover::generate_prover_case(seed),
             2 => abi_diff::generate_abi_diff_case(seed),
             3 => deep_simd_closure::generate_simd_closure_case(seed),
             4 => csmith::generate_csmith_case(seed),
-            _ => own_graph::generate_own_graph_case(seed),
+            5 => own_graph::generate_own_graph_case(seed),
+            _ => derive_roundtrip::generate_derive_roundtrip_case(seed),
         },
     }
 }

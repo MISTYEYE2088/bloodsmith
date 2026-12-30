@@ -4,7 +4,7 @@ use bs_exec::{
     analyze_slot, extract_rejected_slots, summarize_slot_outcomes, FindingKind, ModeRun,
     OracleMode, Runner, RunnerConfig,
 };
-use bs_gen::{generate_case, Campaign};
+use bs_gen::{generate_case, incremental::generate_inc_scenario, Campaign};
 use bs_reduce::reduce_case;
 use clap::{Parser, Subcommand, ValueEnum};
 use rayon::prelude::*;
@@ -24,6 +24,7 @@ enum CliCampaign {
     SimdClosure,
     Csmith,
     OwnGraph,
+    DeriveRoundtrip,
     Mixed,
 }
 
@@ -36,6 +37,7 @@ impl From<CliCampaign> for Campaign {
             CliCampaign::SimdClosure => Campaign::SimdClosure,
             CliCampaign::Csmith => Campaign::Csmith,
             CliCampaign::OwnGraph => Campaign::OwnGraph,
+            CliCampaign::DeriveRoundtrip => Campaign::DeriveRoundtrip,
             CliCampaign::Mixed => Campaign::Mixed,
         }
     }
@@ -87,6 +89,31 @@ enum Command {
         max_reduce_calls: usize,
         #[arg(long)]
         no_reduce: bool,
+    },
+    /// Run warm-vs-cold multi-file incremental cache soundness fuzzing (inspired by #12354).
+    HuntInc {
+        #[arg(long, default_value = "blood")]
+        compiler: PathBuf,
+        #[arg(long)]
+        std_store: Option<PathBuf>,
+        #[arg(long)]
+        blood_cc: Option<PathBuf>,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        #[arg(long, default_value_t = 32)]
+        count: u64,
+        #[arg(long, default_value_t = 4)]
+        edits: usize,
+        #[arg(long, default_value_t = 4)]
+        workers: usize,
+        #[arg(long, default_value = "vm,llvm-dev,x64")]
+        modes: String,
+        #[arg(long, default_value_t = 25)]
+        timeout: u64,
+        #[arg(long, default_value_t = 2)]
+        blood_jobs: usize,
+        #[arg(long, default_value = "./repros-inc")]
+        out: PathBuf,
     },
 }
 
@@ -207,6 +234,132 @@ fn main() -> Result<()> {
             guard.summary.elapsed_ms = t0.elapsed().as_millis();
             guard.summary.repros.sort_by_key(|r| r.seed);
             println!("{}", serde_json::to_string_pretty(&guard.summary)?);
+        }
+        Command::HuntInc {
+            compiler,
+            std_store,
+            blood_cc,
+            seed,
+            count,
+            edits,
+            workers,
+            modes,
+            timeout,
+            blood_jobs,
+            out,
+        } => {
+            let parsed_modes: Vec<OracleMode> = modes
+                .split(',')
+                .filter(|s| !s.trim().is_empty())
+                .map(OracleMode::parse)
+                .collect::<Result<Vec<_>>>()?;
+            let cfg = RunnerConfig {
+                compiler: compiler.clone(),
+                std_store,
+                blood_cc,
+                timeout_sec: timeout,
+                jobs: blood_jobs,
+            };
+            let runner = Runner::new(cfg);
+            let t0 = Instant::now();
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers.max(1))
+                .build()?;
+
+            #[derive(Debug, Default, Serialize)]
+            struct IncSummary {
+                generated: u64,
+                steps_compared: u64,
+                mismatches: u64,
+                elapsed_ms: u128,
+                repros: Vec<String>,
+            }
+            let summary = Mutex::new(IncSummary {
+                generated: count,
+                ..Default::default()
+            });
+
+            let seeds: Vec<u64> = (0..count).map(|i| seed.wrapping_add(i)).collect();
+            pool.install(|| -> Result<()> {
+                seeds.par_iter().try_for_each(|&s| -> Result<()> {
+                    let scen = generate_inc_scenario(s, edits);
+                    let warm_tmp = TempDir::new()?;
+                    let warm_ws = warm_tmp.path().join("ws");
+                    let warm_db = warm_tmp.path().join("db");
+
+                    for (si, step) in scen.steps.iter().enumerate() {
+                        let pairs: Vec<(String, String)> = step
+                            .files
+                            .iter()
+                            .map(|f| (f.rel_path.clone(), f.content.clone()))
+                            .collect();
+                        Runner::write_multi_file_package(&warm_ws, "incws", &pairs)?;
+
+                        for &mode in &parsed_modes {
+                            // Warm run: verdict cache ON, x64 fresh=false!
+                            let warm_run =
+                                runner.run_mode_opts(&warm_ws, &warm_db, mode, 1, false, false)?;
+                            if si == 0 {
+                                continue;
+                            }
+                            // Cold oracle: brand new empty workspace + brand new empty db + verdict cache OFF + x64 fresh=true!
+                            let cold_tmp = TempDir::new()?;
+                            let cold_ws = cold_tmp.path().join("ws");
+                            let cold_db = cold_tmp.path().join("db");
+                            Runner::write_multi_file_package(&cold_ws, "incws", &pairs)?;
+                            let cold_run =
+                                runner.run_mode_opts(&cold_ws, &cold_db, mode, 1, true, true)?;
+
+                            summary.lock().unwrap().steps_compared += 1;
+                            if warm_run.outcomes[0] != cold_run.outcomes[0] {
+                                let dir = out.join(format!(
+                                    "inc-seed-{}-step{}-{}-{}",
+                                    s,
+                                    si,
+                                    step.label,
+                                    mode.name()
+                                ));
+                                fs::create_dir_all(&dir)?;
+                                fs::write(
+                                    dir.join("scenario.json"),
+                                    serde_json::to_string_pretty(&scen)?,
+                                )?;
+                                fs::write(
+                                    dir.join("diff.json"),
+                                    serde_json::to_string_pretty(&serde_json::json!({
+                                        "seed": s,
+                                        "step_index": si,
+                                        "step_label": step.label,
+                                        "mode": mode.name(),
+                                        "warm": warm_run.outcomes[0],
+                                        "cold": cold_run.outcomes[0],
+                                        "warm_detail": warm_run.raw_details[0],
+                                        "cold_detail": cold_run.raw_details[0],
+                                    }))?,
+                                )?;
+                                eprintln!(
+                                    "[INC-MISMATCH] seed={} step={} ({}) mode={} warm={} vs cold={}",
+                                    s,
+                                    si,
+                                    step.label,
+                                    mode.name(),
+                                    warm_run.outcomes[0].summary(),
+                                    cold_run.outcomes[0].summary()
+                                );
+                                let mut g = summary.lock().unwrap();
+                                g.mismatches += 1;
+                                g.repros.push(dir.display().to_string());
+                                break;
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            })?;
+
+            let mut g = summary.lock().unwrap();
+            g.elapsed_ms = t0.elapsed().as_millis();
+            println!("{}", serde_json::to_string_pretty(&*g)?);
         }
     }
     Ok(())

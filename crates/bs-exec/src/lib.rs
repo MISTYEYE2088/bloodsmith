@@ -263,7 +263,34 @@ impl Runner {
         Ok(())
     }
 
-    fn base_cmd(&self, workdir: &Path, db: &Path, extra_env: &[(&str, &str)], all_errors: bool) -> Command {
+    pub fn write_multi_file_package(
+        dir: &Path,
+        pkg_name: &str,
+        files: &[(String, String)],
+    ) -> Result<()> {
+        fs::create_dir_all(dir)?;
+        fs::write(
+            dir.join("package.blood"),
+            format!("Package {{ name: \"{pkg_name}\" }}\n"),
+        )?;
+        for (rel, content) in files {
+            let p = dir.join(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(p, content)?;
+        }
+        Ok(())
+    }
+
+    fn base_cmd_opts(
+        &self,
+        workdir: &Path,
+        db: &Path,
+        extra_env: &[(&str, &str)],
+        all_errors: bool,
+        disable_verdict_cache: bool,
+    ) -> Command {
         let mut cmd = Command::new(&self.cfg.compiler);
         cmd.current_dir(workdir);
         for key in [
@@ -279,11 +306,14 @@ impl Runner {
             "BLOOD_RT_NOCACHE",
             "BLOOD_RT_GUARD",
             "BLOOD_RT_GUARD_UNDERFLOW",
+            "BLOOD_NO_VERDICT_CACHE",
         ] {
             cmd.env_remove(key);
         }
         cmd.env("LC_ALL", "C.UTF-8");
-        cmd.env("BLOOD_NO_VERDICT_CACHE", "1");
+        if disable_verdict_cache {
+            cmd.env("BLOOD_NO_VERDICT_CACHE", "1");
+        }
         cmd.env("BLOOD_BACKTRACE", "1");
         cmd.env("BLOOD_JOBS", self.cfg.jobs.max(1).to_string());
         if let Some(std_store) = &self.cfg.std_store {
@@ -301,6 +331,10 @@ impl Runner {
         }
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         cmd
+    }
+
+    fn base_cmd(&self, workdir: &Path, db: &Path, extra_env: &[(&str, &str)], all_errors: bool) -> Command {
+        self.base_cmd_opts(workdir, db, extra_env, all_errors, true)
     }
 
     pub fn run_check(&self, workdir: &Path, db: &Path, all_errors: bool, wall_sec: u64) -> Result<CheckResult> {
@@ -370,6 +404,20 @@ impl Runner {
         mode: OracleMode,
         slot_count: usize,
     ) -> Result<ModeRun> {
+        self.run_mode_opts(workdir, db, mode, slot_count, true, true)
+    }
+
+    /// Run `blood test` with full control over verdict caching and x64 fresh-provider mode
+    /// (for warm-vs-cold incremental cache fuzzing!).
+    pub fn run_mode_opts(
+        &self,
+        workdir: &Path,
+        db: &Path,
+        mode: OracleMode,
+        slot_count: usize,
+        disable_verdict_cache: bool,
+        x64_fresh: bool,
+    ) -> Result<ModeRun> {
         let mut extra_env: Vec<(&str, &str)> = Vec::new();
         match mode {
             OracleMode::Vm => {}
@@ -378,7 +426,7 @@ impl Runner {
             OracleMode::X64 => {
                 extra_env.push(("BLOOD_DEV_BACKEND", "x64"));
                 extra_env.push(("BLOOD_DEV_STRICT", "1"));
-                extra_env.push(("BLOOD_DEV_FRESH", "1"));
+                extra_env.push(("BLOOD_DEV_FRESH", if x64_fresh { "1" } else { "0" }));
             }
             OracleMode::AsanDev | OracleMode::AsanRel => {
                 extra_env.push(("BLOOD_RT_SCRUB", "1"));
@@ -405,7 +453,7 @@ impl Runner {
 
         let per_test = self.cfg.timeout_sec.clamp(2, 600);
         let wall = (per_test.saturating_mul(slot_count.max(1) as u64) + 30).min(1800);
-        let mut cmd = self.base_cmd(workdir, db, &extra_env, false);
+        let mut cmd = self.base_cmd_opts(workdir, db, &extra_env, false, disable_verdict_cache);
         cmd.arg("test");
         match mode {
             OracleMode::Vm => {
