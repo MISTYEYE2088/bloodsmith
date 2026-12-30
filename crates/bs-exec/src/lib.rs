@@ -701,8 +701,13 @@ impl Runner {
             if calls.is_empty() {
                 calls.push_str("    h = 0u64\n");
             }
+            let body = if src_for_ir.contains("needs { std.tasks.Tasks }") {
+                format!("    provide {{ std.tasks.PoolTasks }} {{\n{calls}    }}\n")
+            } else {
+                calls
+            };
             src_for_ir.push_str(&format!(
-                "\npub fn main() -> u8 {{\n    let h: u64 = 0u64\n{calls}    if h == 0u64 {{ 0u8 }} else {{ 1u8 }}\n}}\n"
+                "\npub fn main() -> u8 {{\n    let h: u64 = 0u64\n{body}    if h == 0u64 {{ 0u8 }} else {{ 1u8 }}\n}}\n"
             ));
         }
         let pkg_name = fs::read_to_string(workdir.join("package.blood"))

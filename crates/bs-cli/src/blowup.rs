@@ -33,6 +33,11 @@ pub const ALL_BLOWUP_FAMILIES: &[BlowupFamily] = &[
         generator: gen_multi_exit_owned_drops,
     },
     BlowupFamily {
+        name: "defer_return_matrix",
+        steps: &[40, 60, 80, 100, 120, 140],
+        generator: gen_defer_return_matrix,
+    },
+    BlowupFamily {
         name: "nested_defer_errdefer",
         steps: &[6, 10, 14, 18, 22, 26],
         generator: gen_nested_defer_errdefer,
@@ -339,6 +344,23 @@ fn gen_multi_exit_owned_drops(n: usize) -> String {
         }
     }
     s.push_str("    acc\n}\n\npub fn case_0() -> u64 {\n    try { multi_drop(999u64)? } catch { DropErr.Code { v } => v }\n}\n\ntest \"t_0\" {\n    assert case_0() == case_0()\n}\n");
+    s
+}
+
+/// Family 2b: Flat scalar `defer` + `match` early `return`s (zero nesting, zero strings —
+/// exposes Θ(D²·E²) memory/time blowup in `blood check` vs O(D+E) for `defer` + `?`).
+fn gen_defer_return_matrix(n: usize) -> String {
+    let mut s = String::from(
+        "namespace bsblow\n\npub fn dispatch(k: u64) -> u64 {\n    let acc: u64 = k\n",
+    );
+    for i in 0..n {
+        let _ = writeln!(s, "    defer {{ acc ^= {i}u64 }}");
+    }
+    s.push_str("    match k {\n");
+    for i in 0..n {
+        let _ = writeln!(s, "        {i}u64 => return acc ^ {i}u64,");
+    }
+    s.push_str("        _ => acc,\n    }\n}\n\npub fn case_0() -> u64 { dispatch(5u64) }\n\ntest \"t_0\" { assert case_0() == case_0() }\n");
     s
 }
 
