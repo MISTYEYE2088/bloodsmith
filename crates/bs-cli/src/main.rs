@@ -22,6 +22,8 @@ enum CliCampaign {
     Prover,
     AbiDiff,
     SimdClosure,
+    Csmith,
+    OwnGraph,
     Mixed,
 }
 
@@ -32,6 +34,8 @@ impl From<CliCampaign> for Campaign {
             CliCampaign::Prover => Campaign::Prover,
             CliCampaign::AbiDiff => Campaign::AbiDiff,
             CliCampaign::SimdClosure => Campaign::SimdClosure,
+            CliCampaign::Csmith => Campaign::Csmith,
+            CliCampaign::OwnGraph => Campaign::OwnGraph,
             CliCampaign::Mixed => Campaign::Mixed,
         }
     }
