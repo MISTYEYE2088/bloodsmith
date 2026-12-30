@@ -166,8 +166,8 @@ pub fn generate_abi_diff_case(seed: u64) -> CaseUnit {
     // 2. Generate a nested niche-packed enum mixing ZST, bool, S1, tuple, and named fields!
     let enum_repr = match rng.gen_range(0..3) {
         0 => "@derive(Copy, Eq)\n",
-        1 => "@derive(Copy, Eq)\n@repr(u8)\n",
-        _ => "@derive(Copy, Eq)\n@repr(i16)\n",
+        1 => "@derive(Copy, Eq)\n@repr(C, u8)\n",
+        _ => "@derive(Copy, Eq)\n@repr(C, i16)\n",
     };
     decls.push(format!(
         "{enum_repr}enum {{TP}}_En {{\n\
