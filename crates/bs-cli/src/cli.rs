@@ -42,6 +42,14 @@ pub struct ToolchainArgs {
     #[arg(long, value_name = "PATH")]
     pub toolchain: Option<PathBuf>,
 
+    /// Optional path to a SanitizerCoverage-instrumented toolchain manifest or directory.
+    #[arg(long, value_name = "PATH")]
+    pub cov_toolchain: Option<PathBuf>,
+
+    /// Optional direct path to a SanitizerCoverage-instrumented Blood compiler (`blood-cov`).
+    #[arg(long, value_name = "PATH")]
+    pub cov_compiler: Option<PathBuf>,
+
     /// Disk-backed scratch root for temporary build/test packages (defaults to
     /// `~/.cache/bloodsmith/work`, never `/tmp` tmpfs).
     #[arg(long, value_name = "DIR")]
@@ -55,6 +63,8 @@ impl Default for ToolchainArgs {
             std_store: None,
             blood_cc: None,
             toolchain: None,
+            cov_toolchain: None,
+            cov_compiler: None,
             work_root: None,
         }
     }
@@ -99,10 +109,12 @@ impl From<CliCampaign> for Campaign {
     }
 }
 
-/// Synthesized AST profile selector for metamorphic hunting (`hunt-meta`).
+/// Input source selector for metamorphic hunting (`hunt-meta`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum MetaSource {
+    #[value(name = "synth")]
+    Synth,
     #[value(name = "synth-full")]
     SynthFull,
     #[value(name = "synth-prover")]
@@ -111,6 +123,10 @@ pub enum MetaSource {
     SynthGenerics,
     #[value(name = "synth-ownership")]
     SynthOwnership,
+    #[value(name = "corpus")]
+    Corpus,
+    #[value(name = "both")]
+    Both,
     #[value(name = "mixed")]
     Mixed,
 }
@@ -118,12 +134,23 @@ pub enum MetaSource {
 impl MetaSource {
     pub fn name(self) -> &'static str {
         match self {
+            Self::Synth => "synth",
             Self::SynthFull => "synth-full",
             Self::SynthProver => "synth-prover",
             Self::SynthGenerics => "synth-generics",
             Self::SynthOwnership => "synth-ownership",
+            Self::Corpus => "corpus",
+            Self::Both => "both",
             Self::Mixed => "mixed",
         }
+    }
+
+    pub fn includes_synth(self) -> bool {
+        !matches!(self, Self::Corpus)
+    }
+
+    pub fn includes_corpus(self, has_corpus_dirs: bool) -> bool {
+        matches!(self, Self::Corpus | Self::Both) || has_corpus_dirs
     }
 
     pub fn synth_profile(self, seed: u64) -> SynthProfile {
@@ -132,7 +159,7 @@ impl MetaSource {
             Self::SynthProver => SynthProfile::ProverHeavy,
             Self::SynthGenerics => SynthProfile::GenericsHeavy,
             Self::SynthOwnership => SynthProfile::OwnershipHeavy,
-            Self::Mixed => match seed % 4 {
+            Self::Synth | Self::Corpus | Self::Both | Self::Mixed => match seed % 4 {
                 0 => SynthProfile::Full,
                 1 => SynthProfile::ProverHeavy,
                 2 => SynthProfile::GenericsHeavy,
@@ -262,8 +289,9 @@ pub enum Command {
         /// Disable the M7 2-package workspace split transform.
         #[arg(long, default_value_t = false)]
         no_two_pkg: bool,
-        /// Optional real `.blood` corpus directories to mutate alongside synthesized seeds.
-        #[arg(long, value_name = "DIR")]
+        /// Optional real `.blood` corpus directories (repeatable or comma-separated) to mutate
+        /// via `tree-sitter-blood` CST mutation alongside synthesized seeds.
+        #[arg(long, value_name = "DIR", value_delimiter = ',')]
         corpus_dir: Vec<PathBuf>,
         /// Maximum number of real-corpus `.blood` files to load.
         #[arg(long, default_value_t = 64)]
@@ -333,6 +361,9 @@ pub enum Command {
         out: PathBuf,
     },
 
+    /// Run coverage-guided evolutionary `tree-sitter-blood` AST corpus fuzzing with AFLFast scheduling.
+    HuntCorpus(HuntCorpusArgs),
+
     /// Run the unified resumable multi-weapon marathon orchestrator.
     Marathon(Box<MarathonArgs>),
 
@@ -384,6 +415,9 @@ pub enum ToolchainCommand {
         opt_level: String,
         #[arg(long, default_value = "off")]
         lto: String,
+        /// Build with SanitizerCoverage (`trace-pc-guard`) instrumentation for compiler coverage feedback.
+        #[arg(long, default_value_t = false)]
+        coverage: bool,
         #[arg(long, default_value_t = false)]
         force: bool,
         #[arg(long, default_value_t = 900)]
@@ -403,6 +437,81 @@ pub enum ToolchainCommand {
         #[arg(long)]
         cache_root: Option<PathBuf>,
     },
+}
+
+/// CLI flags for `bloodsmith hunt-corpus` (coverage-guided `tree-sitter-blood` AST fuzzing).
+#[derive(Debug, Clone, Args)]
+pub struct HuntCorpusArgs {
+    #[command(flatten)]
+    pub tc: ToolchainArgs,
+
+    /// Repeatable or comma-separated directories containing real `.blood` corpus files.
+    #[arg(long, value_name = "PATH", value_delimiter = ',')]
+    pub corpus_dir: Vec<PathBuf>,
+
+    /// Also seed the initial `CorpusQueue` and `DonorPool` with `N` diverse `synth` programs.
+    #[arg(long, default_value_t = 16)]
+    pub seed_from_synth: usize,
+
+    /// Maximum number of `.blood` files loaded from `--corpus-dir`.
+    #[arg(long, default_value_t = 256)]
+    pub max_corpus_files: usize,
+
+    /// Maximum size in bytes of a single corpus `.blood` file.
+    #[arg(long, default_value_t = 32768)]
+    pub max_file_bytes: usize,
+
+    /// Initial PRNG / mutation seed.
+    #[arg(long, default_value_t = 1)]
+    pub seed: u64,
+
+    /// Optional maximum number of mutated programs to evaluate.
+    #[arg(long)]
+    pub count: Option<usize>,
+
+    /// Optional wall-clock time budget in seconds (defaults to `300` if neither `--count` nor `--duration` is set).
+    #[arg(long)]
+    pub duration: Option<u64>,
+
+    /// Parallel worker threads for evaluating mutant batches.
+    #[arg(long, default_value_t = 4)]
+    pub workers: usize,
+
+    /// Number of sequential CST mutation steps per mutant (`0` = random 2..=5).
+    #[arg(long, default_value_t = 3)]
+    pub havoc_steps: usize,
+
+    /// Comma-separated oracle modes executed on check-accepted mutants.
+    #[arg(long, default_value = "vm,llvm-dev,x64,llvm-ir,wasm32,lint")]
+    pub modes: String,
+
+    /// Flag compiler memory blowups whose peak RSS exceeds this limit (in MiB).
+    #[arg(long, default_value_t = 1536)]
+    pub rss_limit_mb: u64,
+
+    /// Per-case compiler/test timeout in seconds.
+    #[arg(long, default_value_t = 20)]
+    pub timeout: u64,
+
+    /// Compiler internal `BLOOD_JOBS` parallelism per subprocess.
+    #[arg(long, default_value_t = 2)]
+    pub jobs: usize,
+
+    /// Maximum oracle calls allowed during automatic `tree-sitter-blood` CST reduction.
+    #[arg(long, default_value_t = 80)]
+    pub max_reduce_calls: usize,
+
+    /// Disable automatic CST reduction on findings.
+    #[arg(long, default_value_t = false)]
+    pub no_reduce: bool,
+
+    /// Output directory for `RunStore`, `coverage_state.bin`, `corpus_queue.json`, and findings.
+    #[arg(long, default_value = "out/hunt-corpus")]
+    pub out: PathBuf,
+
+    /// Resume from `<out>/state.json`, `corpus_queue.json`, and `coverage_state.bin` if present.
+    #[arg(long, default_value_t = false)]
+    pub resume: bool,
 }
 
 /// CLI flags for `bloodsmith marathon`.
@@ -499,6 +608,26 @@ pub struct MarathonArgs {
     #[arg(long, default_value_t = false)]
     pub run_blowup: bool,
 
+    /// Optional real `.blood` corpus directories (repeatable or comma-separated) for `corpus-ast` waves.
+    #[arg(long, value_name = "PATH", value_delimiter = ',')]
+    pub corpus_dir: Vec<PathBuf>,
+
+    /// Run a coverage-guided `corpus-ast` wave every N rounds (`0` disables; default: `3`).
+    #[arg(long)]
+    pub corpus_every: Option<usize>,
+
+    /// Maximum real `.blood` corpus files loaded for `corpus-ast` waves (default: `192`).
+    #[arg(long)]
+    pub corpus_max_files: Option<usize>,
+
+    /// Enable UCB1 adaptive power scheduling across campaign waves (enabled by default).
+    #[arg(long, default_value_t = false, conflicts_with = "no_adaptive_energy")]
+    pub adaptive_energy: bool,
+
+    /// Disable UCB1 adaptive power scheduling across campaign waves.
+    #[arg(long, default_value_t = false, conflicts_with = "adaptive_energy")]
+    pub no_adaptive_energy: bool,
+
     /// Per-case compiler/test timeout in seconds (default: `20`).
     #[arg(long)]
     pub timeout: Option<u64>,
@@ -549,6 +678,8 @@ pub struct MarathonFileConfig {
     pub std_store: Option<PathBuf>,
     pub blood_cc: Option<PathBuf>,
     pub toolchain: Option<PathBuf>,
+    pub cov_toolchain: Option<PathBuf>,
+    pub cov_compiler: Option<PathBuf>,
     pub work_root: Option<PathBuf>,
     pub start_seed: Option<u64>,
     pub duration: Option<u64>,
@@ -569,6 +700,10 @@ pub struct MarathonFileConfig {
     pub inc_edits: Option<usize>,
     pub inc_dev_run: Option<bool>,
     pub run_blowup: Option<bool>,
+    pub corpus_dir: Option<StringOrList>,
+    pub corpus_every: Option<usize>,
+    pub corpus_max_files: Option<usize>,
+    pub adaptive_energy: Option<bool>,
     pub timeout: Option<u64>,
     pub jobs: Option<usize>,
     pub max_reduce_calls: Option<usize>,
@@ -703,17 +838,196 @@ mod tests {
             "build-dev",
             "--jobs",
             "4",
+            "--coverage",
             "--force",
         ])
         .expect("parse toolchain build-dev");
         match cli_tc.command {
             Command::Toolchain {
-                action: ToolchainCommand::BuildDev { jobs, force, .. },
+                action:
+                    ToolchainCommand::BuildDev {
+                        jobs,
+                        coverage,
+                        force,
+                        ..
+                    },
             } => {
                 assert_eq!(jobs, 4);
+                assert!(coverage);
                 assert!(force);
             }
             other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_cov_flags_hunt_corpus_and_marathon_corpus_flags() {
+        let cli_hc = Cli::try_parse_from([
+            "bloodsmith",
+            "hunt-corpus",
+            "--corpus-dir",
+            "/tmp/a,/tmp/b",
+            "--corpus-dir",
+            "/tmp/c",
+            "--seed-from-synth",
+            "8",
+            "--max-corpus-files",
+            "128",
+            "--max-file-bytes",
+            "16384",
+            "--seed",
+            "99",
+            "--count",
+            "50",
+            "--workers",
+            "2",
+            "--havoc-steps",
+            "4",
+            "--modes",
+            "vm,llvm-ir,lint",
+            "--rss-limit-mb",
+            "1024",
+            "--cov-toolchain",
+            "/opt/tc/latest-cov.json",
+            "--cov-compiler",
+            "/opt/tc/blood-cov",
+            "--no-reduce",
+            "--resume",
+            "--out",
+            "/tmp/hc-out",
+        ])
+        .expect("parse hunt-corpus");
+        match cli_hc.command {
+            Command::HuntCorpus(args) => {
+                assert_eq!(
+                    args.corpus_dir,
+                    vec![
+                        PathBuf::from("/tmp/a"),
+                        PathBuf::from("/tmp/b"),
+                        PathBuf::from("/tmp/c"),
+                    ]
+                );
+                assert_eq!(args.seed_from_synth, 8);
+                assert_eq!(args.max_corpus_files, 128);
+                assert_eq!(args.max_file_bytes, 16384);
+                assert_eq!(args.seed, 99);
+                assert_eq!(args.count, Some(50));
+                assert_eq!(args.duration, None);
+                assert_eq!(args.workers, 2);
+                assert_eq!(args.havoc_steps, 4);
+                assert_eq!(args.modes, "vm,llvm-ir,lint");
+                assert_eq!(args.rss_limit_mb, 1024);
+                assert_eq!(
+                    args.tc.cov_toolchain,
+                    Some(PathBuf::from("/opt/tc/latest-cov.json"))
+                );
+                assert_eq!(
+                    args.tc.cov_compiler,
+                    Some(PathBuf::from("/opt/tc/blood-cov"))
+                );
+                assert!(args.no_reduce);
+                assert!(args.resume);
+                assert_eq!(args.out, PathBuf::from("/tmp/hc-out"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Verify defaults for hunt-corpus.
+        let cli_hc_def = Cli::try_parse_from(["bloodsmith", "hunt-corpus"])
+            .expect("parse hunt-corpus defaults");
+        match cli_hc_def.command {
+            Command::HuntCorpus(args) => {
+                assert!(args.corpus_dir.is_empty());
+                assert_eq!(args.seed_from_synth, 16);
+                assert_eq!(args.max_corpus_files, 256);
+                assert_eq!(args.max_file_bytes, 32768);
+                assert_eq!(args.seed, 1);
+                assert_eq!(args.count, None);
+                assert_eq!(args.duration, None);
+                assert_eq!(args.workers, 4);
+                assert_eq!(args.havoc_steps, 3);
+                assert_eq!(args.modes, "vm,llvm-dev,x64,llvm-ir,wasm32,lint");
+                assert_eq!(args.rss_limit_mb, 1536);
+                assert_eq!(args.timeout, 20);
+                assert_eq!(args.jobs, 2);
+                assert_eq!(args.max_reduce_calls, 80);
+                assert!(!args.no_reduce);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Verify marathon --corpus-dir, --corpus-every, --corpus-max-files, --no-adaptive-energy.
+        let cli_m = Cli::try_parse_from([
+            "bloodsmith",
+            "marathon",
+            "--corpus-dir",
+            "/data/blood-ex1,/data/blood-ex2",
+            "--corpus-every",
+            "5",
+            "--corpus-max-files",
+            "64",
+            "--no-adaptive-energy",
+            "--cov-toolchain",
+            "/cache/latest-cov.json",
+        ])
+        .expect("parse marathon corpus flags");
+        match cli_m.command {
+            Command::Marathon(args) => {
+                assert_eq!(
+                    args.corpus_dir,
+                    vec![
+                        PathBuf::from("/data/blood-ex1"),
+                        PathBuf::from("/data/blood-ex2"),
+                    ]
+                );
+                assert_eq!(args.corpus_every, Some(5));
+                assert_eq!(args.corpus_max_files, Some(64));
+                assert!(args.no_adaptive_energy);
+                assert!(!args.adaptive_energy);
+                assert_eq!(
+                    args.tc.cov_toolchain,
+                    Some(PathBuf::from("/cache/latest-cov.json"))
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Conflicting --adaptive-energy + --no-adaptive-energy must be rejected.
+        assert!(Cli::try_parse_from([
+            "bloodsmith",
+            "marathon",
+            "--adaptive-energy",
+            "--no-adaptive-energy",
+        ])
+        .is_err());
+
+        // Verify hunt-meta --source corpus / both / synth parsing.
+        for (raw, expected) in [
+            ("synth", MetaSource::Synth),
+            ("corpus", MetaSource::Corpus),
+            ("both", MetaSource::Both),
+        ] {
+            let cli_meta = Cli::try_parse_from([
+                "bloodsmith",
+                "hunt-meta",
+                "--source",
+                raw,
+                "--corpus-dir",
+                "/tmp/a,/tmp/b",
+            ])
+            .expect("parse hunt-meta");
+            match cli_meta.command {
+                Command::HuntMeta {
+                    source, corpus_dir, ..
+                } => {
+                    assert_eq!(source, expected);
+                    assert_eq!(
+                        corpus_dir,
+                        vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]
+                    );
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
         }
     }
 

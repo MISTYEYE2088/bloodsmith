@@ -8,6 +8,9 @@ use crate::manifest::{
     MANIFEST_FILE_NAME,
 };
 use crate::process::{format_failure_diagnostics, run_command_with_timeout};
+use crate::sancov::{
+    ensure_sancov_cc_wrapper_with_timeout, COV_OUT_ENV, SANCOV_COMPILE_TIMEOUT,
+};
 use crate::wrapper::ensure_asan_clang_wrapper;
 use anyhow::{bail, Context, Result};
 use std::fs;
@@ -18,6 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const GIT_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const VERSION_PROBE_MAX_TIMEOUT: Duration = Duration::from_secs(30);
 const LATEST_POINTER_FILE_NAME: &str = "latest.json";
+const LATEST_COV_POINTER_FILE_NAME: &str = "latest-cov.json";
 
 /// Configuration options for building and caching a development Blood toolchain.
 #[derive(Debug, Clone)]
@@ -28,6 +32,7 @@ pub struct BuildDevOptions {
     pub jobs: usize,
     pub opt_level: String,
     pub lto: String,
+    pub coverage: bool,
     pub force_rebuild: bool,
     pub timeout_sec: u64,
 }
@@ -41,6 +46,7 @@ impl Default for BuildDevOptions {
             jobs: 2,
             opt_level: String::from("2"),
             lto: String::from("off"),
+            coverage: false,
             force_rebuild: false,
             timeout_sec: 900,
         }
@@ -49,7 +55,8 @@ impl Default for BuildDevOptions {
 
 impl BuildDevOptions {
     /// Creates options with safe defaults (`jobs = 2`, `opt_level = "2"`,
-    /// `lto = "off"`, `timeout_sec = 900`, disk-backed `default_cache_root()`).
+    /// `lto = "off"`, `coverage = false`, `timeout_sec = 900`, disk-backed
+    /// `default_cache_root()`).
     pub fn new(blood_repo: impl Into<PathBuf>, seed_compiler: impl Into<PathBuf>) -> Self {
         Self {
             blood_repo: blood_repo.into(),
@@ -59,9 +66,13 @@ impl BuildDevOptions {
     }
 
     /// Returns the profile label recorded in [`ToolchainManifest::profile`],
-    /// e.g. `"release-opt2-lto-off"`.
+    /// e.g. `"release-opt2-lto-off"` or `"release-opt2-lto-off-sancov"`.
     pub fn profile_name(&self) -> String {
-        format!("release-opt{}-lto-{}", self.opt_level, self.lto)
+        if self.coverage {
+            format!("release-opt{}-lto-{}-sancov", self.opt_level, self.lto)
+        } else {
+            format!("release-opt{}-lto-{}", self.opt_level, self.lto)
+        }
     }
 }
 
@@ -96,11 +107,23 @@ pub fn build_dev_toolchain(opts: &BuildDevOptions) -> Result<ToolchainManifest> 
     let git_sha = resolve_git_head(&blood_repo, git_timeout)?;
     let git_short = git_sha[..12].to_string();
 
-    let target_dir = cache_root.join(&git_short);
+    let target_dir = if opts.coverage {
+        cache_root.join(format!("{git_short}-cov"))
+    } else {
+        cache_root.join(&git_short)
+    };
     let manifest_path = target_dir.join(MANIFEST_FILE_NAME);
 
     if !opts.force_rebuild {
-        if let Some(cached) = try_load_valid_cached(&manifest_path, &git_sha) {
+        if let Some(mut cached) = try_load_valid_cached(&manifest_path, &git_sha, opts.coverage) {
+            if opts.coverage {
+                sync_non_cov_manifest_cov_bin(&cache_root, &git_short, &cached.compiler_bin)?;
+            } else if cached.cov_compiler_bin.is_none() {
+                let cov_bin = cache_root.join(format!("{git_short}-cov")).join("blood");
+                if is_executable_file(&cov_bin) {
+                    cached.cov_compiler_bin = Some(cov_bin);
+                }
+            }
             return Ok(cached);
         }
     }
@@ -113,10 +136,20 @@ pub fn build_dev_toolchain(opts: &BuildDevOptions) -> Result<ToolchainManifest> 
         );
     }
 
+    let sancov_cc = if opts.coverage {
+        let wrapper_timeout =
+            remaining_timeout(deadline, "sancov cc wrapper")?.min(SANCOV_COMPILE_TIMEOUT);
+        Some(ensure_sancov_cc_wrapper_with_timeout(
+            &cache_root,
+            wrapper_timeout,
+        )?)
+    } else {
+        None
+    };
+
     let db_dir = target_dir.join("db");
     let compiler_bin = target_dir.join("blood");
     let std_store_dir = target_dir.join("std-store");
-    let latest_path = cache_root.join(LATEST_POINTER_FILE_NAME);
 
     // Clear stale artifacts before rebuilding so failed runs never leave a stale manifest.
     if opts.force_rebuild {
@@ -146,6 +179,7 @@ pub fn build_dev_toolchain(opts: &BuildDevOptions) -> Result<ToolchainManifest> 
     build_cmd
         .current_dir(&blood_repo)
         .env("BLOOD_JOBS", &jobs_str)
+        .env_remove(COV_OUT_ENV)
         .arg("--db")
         .arg(&db_dir)
         .arg("build")
@@ -155,6 +189,11 @@ pub fn build_dev_toolchain(opts: &BuildDevOptions) -> Result<ToolchainManifest> 
         .arg("blood.drive.main")
         .arg("-o")
         .arg(&compiler_bin);
+    if let Some(ref cc) = sancov_cc {
+        build_cmd
+            .env("BLOOD_RELEASE_CC", "clang")
+            .env("BLOOD_CC", cc);
+    }
 
     let build_out =
         run_command_with_timeout(&mut build_cmd, compiler_timeout, "build blood compiler")?;
@@ -178,6 +217,7 @@ pub fn build_dev_toolchain(opts: &BuildDevOptions) -> Result<ToolchainManifest> 
     std_cmd
         .current_dir(&blood_repo)
         .env("BLOOD_JOBS", &jobs_str)
+        .env_remove(COV_OUT_ENV)
         .arg("--db")
         .arg(&db_dir)
         .arg("build")
@@ -208,17 +248,29 @@ pub fn build_dev_toolchain(opts: &BuildDevOptions) -> Result<ToolchainManifest> 
     // Step 4: Ensure host sanitizer clang wrapper if needed.
     let blood_cc = ensure_asan_clang_wrapper(&cache_root)?;
 
-    // Step 5: Atomically write manifest.json and update latest.json pointer.
+    // Step 5: Atomically write manifest.json and update latest pointer(s).
     let built_unix_sec = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
 
+    let cov_compiler_bin = if opts.coverage {
+        Some(compiler_bin.clone())
+    } else {
+        let sibling_cov_bin = cache_root.join(format!("{git_short}-cov")).join("blood");
+        if is_executable_file(&sibling_cov_bin) {
+            Some(sibling_cov_bin)
+        } else {
+            None
+        }
+    };
+
     let manifest = ToolchainManifest {
         git_sha,
-        git_short,
+        git_short: git_short.clone(),
         blood_version,
         built_unix_sec,
-        compiler_bin,
+        compiler_bin: compiler_bin.clone(),
+        cov_compiler_bin,
         std_store: Some(std_store_dir),
         blood_cc,
         db_dir,
@@ -226,9 +278,34 @@ pub fn build_dev_toolchain(opts: &BuildDevOptions) -> Result<ToolchainManifest> 
     };
 
     save_manifest(&manifest_path, &manifest)?;
-    save_manifest(&latest_path, &manifest)?;
+    if opts.coverage {
+        let latest_cov_path = cache_root.join(LATEST_COV_POINTER_FILE_NAME);
+        save_manifest(&latest_cov_path, &manifest)?;
+        sync_non_cov_manifest_cov_bin(&cache_root, &git_short, &compiler_bin)?;
+    } else {
+        let latest_path = cache_root.join(LATEST_POINTER_FILE_NAME);
+        save_manifest(&latest_path, &manifest)?;
+    }
 
     Ok(manifest)
+}
+
+fn sync_non_cov_manifest_cov_bin(
+    cache_root: &Path,
+    git_short: &str,
+    cov_compiler_bin: &Path,
+) -> Result<()> {
+    let non_cov_manifest_path = cache_root.join(git_short).join(MANIFEST_FILE_NAME);
+    if !non_cov_manifest_path.is_file() {
+        return Ok(());
+    }
+    if let Ok(mut non_cov) = read_manifest_file(&non_cov_manifest_path) {
+        if non_cov.cov_compiler_bin.as_deref() != Some(cov_compiler_bin) {
+            non_cov.cov_compiler_bin = Some(cov_compiler_bin.to_path_buf());
+            save_manifest(&non_cov_manifest_path, &non_cov)?;
+        }
+    }
+    Ok(())
 }
 
 fn remaining_timeout(deadline: Instant, stage: &str) -> Result<Duration> {
@@ -264,7 +341,11 @@ fn resolve_git_head(repo: &Path, timeout: Duration) -> Result<String> {
     Ok(sha)
 }
 
-fn try_load_valid_cached(manifest_path: &Path, expected_git_sha: &str) -> Option<ToolchainManifest> {
+fn try_load_valid_cached(
+    manifest_path: &Path,
+    expected_git_sha: &str,
+    expect_coverage: bool,
+) -> Option<ToolchainManifest> {
     if !manifest_path.is_file() {
         return None;
     }
@@ -273,6 +354,14 @@ fn try_load_valid_cached(manifest_path: &Path, expected_git_sha: &str) -> Option
         return None;
     }
     if !is_executable_file(&manifest.compiler_bin) {
+        return None;
+    }
+    if expect_coverage
+        && !manifest
+            .cov_compiler_bin
+            .as_deref()
+            .is_some_and(is_executable_file)
+    {
         return None;
     }
     if !manifest.std_store.as_deref().is_some_and(Path::exists) {

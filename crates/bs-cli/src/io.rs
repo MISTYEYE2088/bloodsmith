@@ -517,12 +517,18 @@ fn probe_compiler_version(compiler: &Path) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub(crate) fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(value)?;
     atomic_write_bytes(path, &bytes)
 }
 
-fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create parent dir {}", parent.display()))?;
+        }
+    }
     let tmp = path.with_extension(format!(
         "tmp.{}",
         std::process::id()

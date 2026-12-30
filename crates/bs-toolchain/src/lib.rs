@@ -7,11 +7,15 @@
 //!   legacy `blood` + `std-store` directories).
 //! - Detect mixed-case host Clang vendor triples (such as
 //!   `x86_64-openEuler-linux-gnu`) and install a `0o755` normalization wrapper.
+//! - Compile an embedded SanitizerCoverage (`trace-pc-guard`) runtime and
+//!   install the `bloodsmith-sancov-cc` wrapper for coverage-instrumented
+//!   compiler builds.
 
 mod builder;
 mod fs_util;
 mod manifest;
 mod process;
+mod sancov;
 mod wrapper;
 
 pub use builder::{build_dev_toolchain, BuildDevOptions};
@@ -19,6 +23,7 @@ pub use fs_util::{default_cache_root, disk_work_root};
 pub use manifest::{
     list_cached_toolchains, load_manifest, probe_blood_version, save_manifest, ToolchainManifest,
 };
+pub use sancov::{ensure_sancov_cc_wrapper, COV_MAGIC, COV_OUT_ENV};
 pub use wrapper::{ensure_asan_clang_wrapper, needs_vendor_lowercase_triple};
 
 #[cfg(test)]
@@ -26,6 +31,7 @@ mod tests {
     use super::*;
     use crate::fs_util::{is_executable_file, is_tmp_path, resolve_cache_base_from};
     use crate::process::run_command_with_timeout;
+    use crate::sancov::render_sancov_wrapper_script;
     use crate::wrapper::ensure_asan_clang_wrapper_for_triple;
     use std::ffi::OsStr;
     use std::fs;
@@ -88,6 +94,7 @@ mod tests {
             blood_version: "blood 0.0.27".to_string(),
             built_unix_sec: 1_750_000_000,
             compiler_bin: tc_dir.join("blood"),
+            cov_compiler_bin: None,
             std_store: Some(tc_dir.join("std-store")),
             blood_cc: Some(tmp.path().join("wrappers/bloodsmith-clang")),
             db_dir: tc_dir.join("db"),
@@ -189,6 +196,7 @@ echo "blood 0.0.27-legacy (store=$BLOOD_STD_STORE)"
             blood_version: "blood 0.0.26".to_string(),
             built_unix_sec: 1000,
             compiler_bin: cache_root.join("111111111111/blood"),
+            cov_compiler_bin: None,
             std_store: Some(cache_root.join("111111111111/std-store")),
             blood_cc: None,
             db_dir: cache_root.join("111111111111/db"),
@@ -200,6 +208,7 @@ echo "blood 0.0.27-legacy (store=$BLOOD_STD_STORE)"
             blood_version: "blood 0.0.27".to_string(),
             built_unix_sec: 2000,
             compiler_bin: cache_root.join("222222222222/blood"),
+            cov_compiler_bin: None,
             std_store: Some(cache_root.join("222222222222/std-store")),
             blood_cc: None,
             db_dir: cache_root.join("222222222222/db"),
@@ -719,5 +728,586 @@ echo "second line ignored"
         assert!(out.status.success());
         assert_eq!(out.stdout.len(), 256 * 1024);
         assert!(out.stdout.iter().all(|&b| b == b'A'));
+    }
+
+    #[test]
+    fn manifest_backwards_compat_and_sibling_cov_discovery() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cache_root = tmp.path().join("toolchains");
+        let tc_dir = cache_root.join("abcdef012345");
+        fs::create_dir_all(&tc_dir).expect("create tc_dir");
+
+        // Older manifest JSON omitting `cov_compiler_bin` must deserialize cleanly.
+        let legacy_json = format!(
+            r#"{{
+  "git_sha": "abcdef0123456789abcdef0123456789abcdef01",
+  "git_short": "abcdef012345",
+  "blood_version": "blood 0.0.27",
+  "built_unix_sec": 1750000000,
+  "compiler_bin": "{}",
+  "std_store": "{}",
+  "blood_cc": null,
+  "db_dir": "{}",
+  "profile": "release-opt2-lto-off"
+}}
+"#,
+            tc_dir.join("blood").display(),
+            tc_dir.join("std-store").display(),
+            tc_dir.join("db").display(),
+        );
+        let manifest_path = tc_dir.join("manifest.json");
+        fs::write(&manifest_path, &legacy_json).expect("write legacy json");
+
+        let parsed = load_manifest(&manifest_path).expect("parse legacy manifest");
+        assert_eq!(parsed.cov_compiler_bin, None);
+
+        // Serializing with `cov_compiler_bin: None` omits the key.
+        let serialized = serde_json::to_string(&parsed).expect("serialize manifest");
+        assert!(!serialized.contains("cov_compiler_bin"));
+
+        // Non-executable `<dir>-cov/blood` must NOT be discovered.
+        let cov_dir = cache_root.join("abcdef012345-cov");
+        let sibling_cov_bin = cov_dir.join("blood");
+        fs::create_dir_all(&cov_dir).expect("create cov dir");
+        fs::write(&sibling_cov_bin, "#!/bin/sh\nexit 0\n").expect("write non-exec cov bin");
+        #[cfg(unix)]
+        fs::set_permissions(&sibling_cov_bin, fs::Permissions::from_mode(0o644))
+            .expect("chmod 0644");
+        assert_eq!(
+            load_manifest(&tc_dir)
+                .expect("load with non-exec sibling")
+                .cov_compiler_bin,
+            None
+        );
+
+        // Executable `<dir>/blood-cov` is auto-discovered when sibling `<dir>-cov/blood` is not exec.
+        let local_cov_bin = tc_dir.join("blood-cov");
+        write_executable_script(&local_cov_bin, "#!/bin/sh\nexit 0\n");
+        assert_eq!(
+            load_manifest(&tc_dir)
+                .expect("load with local blood-cov")
+                .cov_compiler_bin,
+            Some(local_cov_bin.clone())
+        );
+
+        // Executable sibling `<dir>-cov/blood` takes precedence and works from dir,
+        // `manifest.json`, and `latest.json`.
+        write_executable_script(&sibling_cov_bin, "#!/bin/sh\nexit 0\n");
+        assert_eq!(
+            load_manifest(&tc_dir)
+                .expect("load dir with sibling cov")
+                .cov_compiler_bin,
+            Some(sibling_cov_bin.clone())
+        );
+        assert_eq!(
+            load_manifest(&manifest_path)
+                .expect("load manifest.json with sibling cov")
+                .cov_compiler_bin,
+            Some(sibling_cov_bin.clone())
+        );
+
+        let latest_path = cache_root.join("latest.json");
+        fs::write(&latest_path, &legacy_json).expect("write latest.json without cov field");
+        assert_eq!(
+            load_manifest(&latest_path)
+                .expect("load latest.json with sibling cov")
+                .cov_compiler_bin,
+            Some(sibling_cov_bin.clone())
+        );
+
+        // Explicit `cov_compiler_bin: Some(...)` in JSON is preserved over sibling discovery.
+        let mut with_explicit = parsed;
+        let explicit_path = tmp.path().join("custom-cov-blood");
+        with_explicit.cov_compiler_bin = Some(explicit_path.clone());
+        save_manifest(&manifest_path, &with_explicit).expect("save explicit cov manifest");
+        assert_eq!(
+            load_manifest(&manifest_path)
+                .expect("load explicit cov manifest")
+                .cov_compiler_bin,
+            Some(explicit_path)
+        );
+
+        // Legacy directory layout also auto-discovers sibling `<dir>-cov/blood`.
+        let legacy_dir = tmp.path().join("legacy-auto");
+        fs::create_dir_all(legacy_dir.join("std-store")).expect("create legacy std-store");
+        write_executable_script(
+            &legacy_dir.join("blood"),
+            "#!/bin/sh\necho 'blood 0.0.27-legacy'\n",
+        );
+        let legacy_sibling_cov = tmp.path().join("legacy-auto-cov/blood");
+        write_executable_script(&legacy_sibling_cov, "#!/bin/sh\nexit 0\n");
+        let loaded_legacy = load_manifest(&legacy_dir).expect("load legacy with sibling cov");
+        assert_eq!(loaded_legacy.cov_compiler_bin, Some(legacy_sibling_cov));
+    }
+
+    #[test]
+    fn build_dev_options_profile_name_with_and_without_coverage() {
+        let mut opts = BuildDevOptions::new("/repo", "/seed");
+        assert!(!opts.coverage);
+        assert_eq!(opts.profile_name(), "release-opt2-lto-off");
+
+        opts.coverage = true;
+        assert_eq!(opts.profile_name(), "release-opt2-lto-off-sancov");
+
+        opts.opt_level = String::from("3");
+        opts.lto = String::from("thin");
+        assert_eq!(opts.profile_name(), "release-opt3-lto-thin-sancov");
+
+        opts.coverage = false;
+        assert_eq!(opts.profile_name(), "release-opt3-lto-thin");
+    }
+
+    #[test]
+    fn sancov_wrapper_arg_routing_synthetic() {
+        let tmp = TempDir::new().expect("tempdir");
+        let rt_obj = tmp.path().join("dir with spaces/bs_sancov_rt.o");
+        let wrapper = tmp.path().join("bloodsmith-sancov-cc");
+        let script =
+            render_sancov_wrapper_script(&rt_obj, Some("x86_64-openEuler-linux-gnu"));
+        write_executable_script(&wrapper, &script);
+
+        let fake_bin_dir = tmp.path().join("fake-bin");
+        let fake_clang = fake_bin_dir.join("clang");
+        write_executable_script(
+            &fake_clang,
+            r#"#!/bin/sh
+for a in "$@"; do
+    printf '[%s]\n' "$a"
+done
+"#,
+        );
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let test_path = format!("{}:{orig_path}", fake_bin_dir.display());
+
+        let run_wrapper = |args: &[&str]| -> String {
+            let out = Command::new(&wrapper)
+                .env("PATH", &test_path)
+                .args(args)
+                .output()
+                .expect("run sancov wrapper");
+            assert!(
+                out.status.success(),
+                "wrapper failed for {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        // 1) Passthrough flags never inject sancov or append rt_obj.
+        for flag in [
+            "-###",
+            "--version",
+            "-dumpmachine",
+            "-print-resource-dir",
+            "-E",
+            "-M",
+            "-MM",
+        ] {
+            assert_eq!(run_wrapper(&[flag, "foo.ll"]), format!("[{flag}]\n[foo.ll]\n"));
+        }
+
+        // 2) `-c` with `*.ll` or `*.bc` injects `-fsanitize-coverage=trace-pc-guard` before args.
+        assert_eq!(
+            run_wrapper(&["-c", "unit.ll", "-o", "unit.o"]),
+            "[-fsanitize-coverage=trace-pc-guard]\n[-c]\n[unit.ll]\n[-o]\n[unit.o]\n"
+        );
+        assert_eq!(
+            run_wrapper(&["-c", "/path/with spaces/unit.bc", "-o", "unit.o"]),
+            "[-fsanitize-coverage=trace-pc-guard]\n[-c]\n[/path/with spaces/unit.bc]\n[-o]\n[unit.o]\n"
+        );
+
+        // 3) `-c` without `*.ll`/`*.bc` passes straight through to clang.
+        assert_eq!(
+            run_wrapper(&["-c", "runtime.c", "-o", "runtime.o"]),
+            "[-c]\n[runtime.c]\n[-o]\n[runtime.o]\n"
+        );
+
+        // 4) Link step (no `-c`) appends rt_obj at the end.
+        assert_eq!(
+            run_wrapper(&["unit.o", "-o", "app"]),
+            format!("[unit.o]\n[-o]\n[app]\n[{}]\n", rt_obj.display())
+        );
+
+        // 5) Link step with `-fsanitize=address` on mixed-case host triple rewrites target cleanly.
+        assert_eq!(
+            run_wrapper(&[
+                "--target=x86_64-unknown-linux-gnu",
+                "-fsanitize=address",
+                "unit.o",
+                "-o",
+                "app_asan",
+            ]),
+            format!(
+                "[--target=x86_64-openEuler-linux-gnu]\n[-fsanitize=address]\n[unit.o]\n[-o]\n[app_asan]\n[{}]\n",
+                rt_obj.display()
+            )
+        );
+    }
+
+    #[test]
+    fn build_dev_toolchain_coverage_mode_isolation_and_manifest_sync() {
+        let tmp = TempDir::new().expect("tempdir");
+        let repo_dir = tmp.path().join("blood-repo");
+        fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo_dir)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.name", "BloodSmith Test"]);
+        run_git(&["config", "user.email", "test@bloodsmith.local"]);
+        run_git(&["commit", "--allow-empty", "-q", "-m", "initial commit"]);
+        let head_sha = run_git(&["rev-parse", "HEAD"]);
+        let head_short = &head_sha[..12];
+
+        let cache_root = tmp.path().join("toolchains");
+        let expected_sancov_cc = cache_root.join("wrappers/bloodsmith-sancov-cc");
+        let env_log = tmp.path().join("seed-env.log");
+        let seed_compiler = tmp.path().join("mock-seed-blood");
+
+        let seed_script = format!(
+            r#"#!/bin/sh
+set -eu
+printf 'RELEASE_CC=%s|BLOOD_CC=%s\n' "${{BLOOD_RELEASE_CC:-}}" "${{BLOOD_CC:-}}" >> '{env_log}'
+out_bin=""
+while [ $# -gt 0 ]; do
+    if [ "$1" = "-o" ]; then
+        shift
+        out_bin="$1"
+    fi
+    shift
+done
+cat > "$out_bin" <<'EOF'
+#!/bin/sh
+set -eu
+if [ "${{1:-}}" = "--version" ]; then
+    if [ -n "${{BLOODSMITH_COV_OUT:-}}" ]; then
+        echo "BLOODSMITH_COV_OUT leaked into --version" >&2
+        exit 1
+    fi
+    echo "blood 0.0.27-dev (mock)"
+    exit 0
+fi
+if [ -n "${{BLOODSMITH_COV_OUT:-}}" ]; then
+    echo "BLOODSMITH_COV_OUT leaked into std-store build" >&2
+    exit 1
+fi
+std_dir=""
+while [ $# -gt 0 ]; do
+    if [ "$1" = "--std-store" ]; then
+        shift
+        std_dir="$1"
+    fi
+    shift
+done
+mkdir -p "$std_dir"
+echo "sysroot" > "$std_dir/sysroot.k2"
+EOF
+chmod 755 "$out_bin"
+"#,
+            env_log = env_log.display()
+        );
+        write_executable_script(&seed_compiler, &seed_script);
+
+        // 1) Build normal (non-cov) toolchain first.
+        let mut opts = BuildDevOptions::new(&repo_dir, &seed_compiler);
+        opts.cache_root = cache_root.clone();
+        opts.timeout_sec = 60;
+        let non_cov = build_dev_toolchain(&opts).expect("build non-cov toolchain");
+        assert_eq!(non_cov.profile, "release-opt2-lto-off");
+        assert_eq!(non_cov.cov_compiler_bin, None);
+        assert_eq!(non_cov.compiler_bin, cache_root.join(head_short).join("blood"));
+        assert!(cache_root.join("latest.json").is_file());
+        assert!(!cache_root.join("latest-cov.json").exists());
+
+        // 2) Build coverage-instrumented toolchain.
+        opts.coverage = true;
+        let cov = build_dev_toolchain(&opts).expect("build cov toolchain");
+        let expected_cov_bin = cache_root.join(format!("{head_short}-cov")).join("blood");
+        assert_eq!(cov.profile, "release-opt2-lto-off-sancov");
+        assert_eq!(cov.compiler_bin, expected_cov_bin);
+        assert_eq!(cov.cov_compiler_bin, Some(expected_cov_bin.clone()));
+        assert!(cache_root
+            .join(format!("{head_short}-cov"))
+            .join("manifest.json")
+            .is_file());
+        assert!(cache_root.join("latest-cov.json").is_file());
+
+        // Verify seed compiler received BLOOD_RELEASE_CC=clang and BLOOD_CC=<sancov_cc>.
+        let env_lines: Vec<String> = fs::read_to_string(&env_log)
+            .expect("read env log")
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(env_lines.len(), 2);
+        assert_eq!(
+            env_lines[1],
+            format!("RELEASE_CC=clang|BLOOD_CC={}", expected_sancov_cc.display())
+        );
+
+        // `latest.json` must NOT have been overwritten with the cov toolchain.
+        let raw_latest: ToolchainManifest = serde_json::from_str(
+            &fs::read_to_string(cache_root.join("latest.json")).expect("read latest.json"),
+        )
+        .expect("parse latest.json");
+        assert_eq!(raw_latest.compiler_bin, non_cov.compiler_bin);
+        assert_eq!(raw_latest.profile, "release-opt2-lto-off");
+
+        // `<git_short>/manifest.json` MUST have been updated with `cov_compiler_bin`.
+        let raw_non_cov: ToolchainManifest = serde_json::from_str(
+            &fs::read_to_string(cache_root.join(head_short).join("manifest.json"))
+                .expect("read non-cov manifest"),
+        )
+        .expect("parse non-cov manifest");
+        assert_eq!(raw_non_cov.cov_compiler_bin, Some(expected_cov_bin.clone()));
+
+        // Second coverage build hits cache without invoking seed_compiler again.
+        let cov_cached = build_dev_toolchain(&opts).expect("cached cov build");
+        assert_eq!(cov_cached, cov);
+        assert_eq!(
+            fs::read_to_string(&env_log)
+                .expect("read env log")
+                .lines()
+                .count(),
+            2
+        );
+
+        // 3) Forced non-cov rebuild auto-populates `cov_compiler_bin` from sibling `<git_short>-cov/blood`.
+        opts.coverage = false;
+        opts.force_rebuild = true;
+        let non_cov_rebuilt = build_dev_toolchain(&opts).expect("rebuilt non-cov toolchain");
+        assert_eq!(non_cov_rebuilt.profile, "release-opt2-lto-off");
+        assert_eq!(
+            non_cov_rebuilt.cov_compiler_bin,
+            Some(expected_cov_bin)
+        );
+    }
+
+    #[test]
+    fn sancov_end_to_end_live_two_branch_coverage() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cache_root = tmp.path().join("sancov-cache");
+
+        // 1) Install runtime + wrapper and verify artifacts + permissions.
+        let wrapper = ensure_sancov_cc_wrapper(&cache_root).expect("ensure_sancov_cc_wrapper");
+        let wrappers_dir = cache_root.join("wrappers");
+        let rt_c = wrappers_dir.join("bs_sancov_rt.c");
+        let rt_o = wrappers_dir.join("bs_sancov_rt.o");
+        assert_eq!(wrapper, wrappers_dir.join("bloodsmith-sancov-cc"));
+        assert!(rt_c.is_file());
+        assert!(rt_o.is_file());
+        assert!(is_executable_file(&wrapper));
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&wrapper)
+                .expect("wrapper metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+
+        // Calling again skips recompile when `.c` matches and `.o` exists.
+        let mtime_before = fs::metadata(&rt_o)
+            .expect("rt_o meta")
+            .modified()
+            .expect("rt_o mtime");
+        let wrapper_again =
+            ensure_sancov_cc_wrapper(&cache_root).expect("second ensure_sancov_cc_wrapper");
+        assert_eq!(wrapper_again, wrapper);
+        let mtime_after = fs::metadata(&rt_o)
+            .expect("rt_o meta after")
+            .modified()
+            .expect("rt_o mtime after");
+        assert_eq!(mtime_before, mtime_after);
+
+        // 2) Compile a 2-branch C program to LLVM IR -> `.o` -> executable via wrapper.
+        let foo_c = tmp.path().join("foo.c");
+        let foo_ll = tmp.path().join("foo.ll");
+        let foo_o = tmp.path().join("foo.o");
+        let foo_bin = tmp.path().join("foo");
+
+        fs::write(
+            &foo_c,
+            r#"volatile int g_sink = 0;
+__attribute__((noinline)) static void take_arg_branch(void) { g_sink += 11; }
+__attribute__((noinline)) static void take_default_branch(void) { g_sink += 22; }
+int main(int argc, char **argv) {
+    (void)argv;
+    if (argc > 1) {
+        take_arg_branch();
+    } else {
+        take_default_branch();
+    }
+    return 0;
+}
+"#,
+        )
+        .expect("write foo.c");
+
+        let emit_ir = Command::new("clang")
+            .args(["-S", "-emit-llvm"])
+            .arg(&foo_c)
+            .arg("-o")
+            .arg(&foo_ll)
+            .output()
+            .expect("clang -S -emit-llvm");
+        assert!(
+            emit_ir.status.success(),
+            "emit llvm ir failed: {}",
+            String::from_utf8_lossy(&emit_ir.stderr)
+        );
+
+        let compile_obj = Command::new(&wrapper)
+            .arg("-c")
+            .arg(&foo_ll)
+            .arg("-o")
+            .arg(&foo_o)
+            .output()
+            .expect("bloodsmith-sancov-cc -c foo.ll");
+        assert!(
+            compile_obj.status.success(),
+            "sancov compile failed: {}",
+            String::from_utf8_lossy(&compile_obj.stderr)
+        );
+
+        let link_bin = Command::new(&wrapper)
+            .arg(&foo_o)
+            .arg("-o")
+            .arg(&foo_bin)
+            .output()
+            .expect("bloodsmith-sancov-cc link foo.o");
+        assert!(
+            link_bin.status.success(),
+            "sancov link failed: {}",
+            String::from_utf8_lossy(&link_bin.stderr)
+        );
+
+        // 3) Run without BLOODSMITH_COV_OUT and with empty env var (must exit cleanly).
+        let run_no_env = Command::new(&foo_bin)
+            .env_remove(COV_OUT_ENV)
+            .output()
+            .expect("run foo without COV_OUT_ENV");
+        assert!(run_no_env.status.success());
+
+        let run_empty_env = Command::new(&foo_bin)
+            .env(COV_OUT_ENV, "")
+            .output()
+            .expect("run foo with empty COV_OUT_ENV");
+        assert!(run_empty_env.status.success());
+
+        // 4) Run with 0 args vs 1 arg into two separate BSCOV001 output files.
+        let cov0_path = tmp.path().join("cov0.bin");
+        let cov1_path = tmp.path().join("cov1.bin");
+
+        let run0 = Command::new(&foo_bin)
+            .env(COV_OUT_ENV, &cov0_path)
+            .output()
+            .expect("run foo with 0 args");
+        assert!(
+            run0.status.success(),
+            "foo (0 args) failed: {}",
+            String::from_utf8_lossy(&run0.stderr)
+        );
+
+        let run1 = Command::new(&foo_bin)
+            .arg("branch-arg")
+            .env(COV_OUT_ENV, &cov1_path)
+            .output()
+            .expect("run foo with 1 arg");
+        assert!(
+            run1.status.success(),
+            "foo (1 arg) failed: {}",
+            String::from_utf8_lossy(&run1.stderr)
+        );
+
+        let parse_bscov = |path: &Path| -> (u32, u32, Vec<u8>) {
+            let bytes = fs::read(path).expect("read coverage file");
+            assert!(bytes.len() >= 16, "coverage file too short: {}", bytes.len());
+            assert_eq!(&bytes[..8], COV_MAGIC);
+            let total_edges = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes"));
+            let hit_count = u32::from_le_bytes(bytes[12..16].try_into().expect("4 bytes"));
+            let expected_bitset_len = (total_edges as usize + 8) / 8;
+            let bitset = bytes[16..].to_vec();
+            assert_eq!(bitset.len(), expected_bitset_len);
+            assert!(total_edges > 0, "expected total_edges > 0");
+            assert!(hit_count > 0, "expected hit_count > 0");
+            assert!(hit_count <= total_edges, "hit_count exceeded total_edges");
+            assert_eq!(bitset[0] & 1, 0, "bit 0 must remain unset (1-based edge IDs)");
+            let popcount: u32 = bitset.iter().map(|b| b.count_ones()).sum();
+            assert_eq!(popcount, hit_count, "bitset popcount must equal hit_count");
+            (total_edges, hit_count, bitset)
+        };
+
+        let (edges0, hits0, bits0) = parse_bscov(&cov0_path);
+        let (edges1, hits1, bits1) = parse_bscov(&cov1_path);
+        assert_eq!(edges0, edges1, "same binary must report identical total_edges");
+        assert!(hits0 < edges0, "0-arg run should not cover every branch");
+        assert!(hits1 < edges1, "1-arg run should not cover every branch");
+        assert_ne!(
+            bits0, bits1,
+            "0-arg and 1-arg runs must produce distinct BSCOV001 bitsets"
+        );
+
+        // 5) Modifying bs_sancov_rt.c triggers clean recompile and restores embedded source.
+        fs::write(&rt_c, "/* tampered */\n").expect("tamper rt_c");
+        ensure_sancov_cc_wrapper(&cache_root).expect("re-ensure after tampering rt_c");
+        assert!(fs::read_to_string(&rt_c)
+            .expect("read restored rt_c")
+            .contains("BSCOV001"));
+        assert!(rt_o.is_file());
+
+        // 6) Verify combined `-fsanitize=address` + sancov link on mixed-case host triples.
+        if let Ok(host_probe) = Command::new("clang").arg("-dumpmachine").output() {
+            if host_probe.status.success() {
+                let host_triple = String::from_utf8_lossy(&host_probe.stdout)
+                    .trim()
+                    .to_string();
+                if needs_vendor_lowercase_triple(&host_triple).is_some() {
+                    let mut parts: Vec<&str> = host_triple.split('-').collect();
+                    parts[1] = "unknown";
+                    let unknown_triple = parts.join("-");
+                    let asan_bin = tmp.path().join("foo_asan_cov");
+                    let asan_cov_path = tmp.path().join("cov_asan.bin");
+                    let link_asan = Command::new(&wrapper)
+                        .arg(format!("--target={unknown_triple}"))
+                        .arg("-fsanitize=address")
+                        .arg(&foo_o)
+                        .arg("-o")
+                        .arg(&asan_bin)
+                        .output()
+                        .expect("link sancov + ASan through wrapper");
+                    assert!(
+                        link_asan.status.success(),
+                        "sancov + ASan link failed: {}",
+                        String::from_utf8_lossy(&link_asan.stderr)
+                    );
+                    let run_asan = Command::new(&asan_bin)
+                        .env("ASAN_OPTIONS", "detect_leaks=0")
+                        .env(COV_OUT_ENV, &asan_cov_path)
+                        .output()
+                        .expect("run foo_asan_cov");
+                    assert!(
+                        run_asan.status.success(),
+                        "foo_asan_cov failed: {}",
+                        String::from_utf8_lossy(&run_asan.stderr)
+                    );
+                    let (asan_edges, asan_hits, _) = parse_bscov(&asan_cov_path);
+                    assert_eq!(asan_edges, edges0);
+                    assert!(asan_hits > 0);
+                }
+            }
+        }
     }
 }

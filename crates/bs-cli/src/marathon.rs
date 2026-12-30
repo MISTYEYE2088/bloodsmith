@@ -9,13 +9,22 @@ use crate::cli::{
     parse_campaigns, parse_modes, MarathonArgs, MarathonFileConfig, MetaSource, StringOrList,
     ToolchainArgs,
 };
-use crate::hunt_cmd::{run_emi_wave, run_hunt_wave, run_inc_wave};
-use crate::io::RunStore;
+use crate::corpus_cmd::{
+    collect_initial_seeds, ingest_queue_into_donors, ingest_source_into_donors, run_corpus_wave,
+    CorpusWaveConfig,
+};
+use crate::hunt_cmd::{run_emi_wave, run_hunt_wave, run_inc_wave, WaveMetrics};
+use crate::io::{atomic_write_json, RunStore};
 use crate::meta_cmd::run_meta_wave;
 use crate::toolchain_cmd::resolve_runner_config;
 use anyhow::Result;
+use bs_corpus::DonorPool;
+use bs_cov::{
+    CampaignPowerSchedule, CorpusQueue, CoverageDelta, GlobalCoverage, DEFAULT_MAX_ENTRIES,
+};
 use bs_exec::{OracleMode, Runner};
 use bs_gen::Campaign;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -25,6 +34,10 @@ pub const DEFAULT_MARATHON_MODES: &str = "vm,llvm-dev,llvm-rel,x64,llvm-ir";
 pub const DEFAULT_MARATHON_NATIVE_MODES: &str = "llvm-dev,llvm-rel,x64,asan-dev,llvm-ir";
 pub const DEFAULT_MARATHON_META_MODES: &str = "vm,llvm-ir,wasm32";
 pub const DEFAULT_MARATHON_INC_MODES: &str = "vm,llvm-dev,x64";
+
+const DEFAULT_CORPUS_MAX_FILE_BYTES: usize = 32_768;
+const DEFAULT_CORPUS_SYNTH_SEEDS: usize = 16;
+const DEFAULT_CORPUS_RSS_LIMIT_MB: u64 = 1536;
 
 /// Fully merged and validated marathon runtime configuration.
 #[derive(Debug, Clone)]
@@ -49,6 +62,10 @@ pub struct ResolvedMarathonConfig {
     pub inc_edits: usize,
     pub inc_dev_run: bool,
     pub run_blowup: bool,
+    pub corpus_dirs: Vec<PathBuf>,
+    pub corpus_every: usize,
+    pub corpus_max_files: usize,
+    pub adaptive_energy: bool,
     pub timeout: u64,
     pub jobs: usize,
     pub max_reduce_calls: usize,
@@ -77,6 +94,8 @@ impl ResolvedMarathonConfig {
             std_store: args.tc.std_store.clone().or(file.std_store),
             blood_cc: args.tc.blood_cc.clone().or(file.blood_cc),
             toolchain: args.tc.toolchain.clone().or(file.toolchain),
+            cov_toolchain: args.tc.cov_toolchain.clone().or(file.cov_toolchain),
+            cov_compiler: args.tc.cov_compiler.clone().or(file.cov_compiler),
             work_root: args.tc.work_root.clone().or(file.work_root),
         };
 
@@ -114,6 +133,34 @@ impl ResolvedMarathonConfig {
             .or_else(|| file.inc_modes.map(StringOrList::into_csv))
             .unwrap_or_else(|| DEFAULT_MARATHON_INC_MODES.to_string());
 
+        let cli_corpus_dirs: Vec<PathBuf> = args
+            .corpus_dir
+            .iter()
+            .filter(|p| !p.as_os_str().is_empty())
+            .cloned()
+            .collect();
+        let corpus_dirs = if !cli_corpus_dirs.is_empty() {
+            cli_corpus_dirs
+        } else if let Some(file_dirs) = file.corpus_dir {
+            file_dirs
+                .into_csv()
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let adaptive_energy = if args.no_adaptive_energy {
+            false
+        } else if args.adaptive_energy {
+            true
+        } else {
+            file.adaptive_energy.unwrap_or(true)
+        };
+
         Ok(Self {
             tc,
             start_seed,
@@ -135,6 +182,13 @@ impl ResolvedMarathonConfig {
             inc_edits: args.inc_edits.or(file.inc_edits).unwrap_or(8).max(1),
             inc_dev_run: args.inc_dev_run || file.inc_dev_run.unwrap_or(false),
             run_blowup: args.run_blowup || file.run_blowup.unwrap_or(false),
+            corpus_dirs,
+            corpus_every: args.corpus_every.or(file.corpus_every).unwrap_or(3),
+            corpus_max_files: args
+                .corpus_max_files
+                .or(file.corpus_max_files)
+                .unwrap_or(192),
+            adaptive_energy,
             timeout: args.timeout.or(file.timeout).unwrap_or(20).max(1),
             jobs: args.jobs.or(file.jobs).unwrap_or(2).max(1),
             max_reduce_calls: args.max_reduce_calls.or(file.max_reduce_calls).unwrap_or(80),
@@ -170,6 +224,12 @@ impl ResolvedMarathonConfig {
             "inc_edits": self.inc_edits,
             "inc_dev_run": self.inc_dev_run,
             "run_blowup": self.run_blowup,
+            "corpus_dirs": self.corpus_dirs,
+            "corpus_every": self.corpus_every,
+            "corpus_max_files": self.corpus_max_files,
+            "adaptive_energy": self.adaptive_energy,
+            "cov_toolchain": self.tc.cov_toolchain,
+            "cov_compiler": self.tc.cov_compiler,
             "timeout": self.timeout,
             "jobs": self.jobs,
             "max_reduce_calls": self.max_reduce_calls,
@@ -178,7 +238,135 @@ impl ResolvedMarathonConfig {
     }
 }
 
-/// Run the unified resumable multi-weapon marathon session.
+fn load_or_init_power_schedule(path: &Path, resume: bool) -> CampaignPowerSchedule {
+    if resume && path.is_file() {
+        fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<CampaignPowerSchedule>(&bytes).ok())
+            .unwrap_or_default()
+    } else {
+        CampaignPowerSchedule::default()
+    }
+}
+
+fn load_or_init_global_cov(path: &Path, resume: bool) -> GlobalCoverage {
+    if resume && path.is_file() {
+        GlobalCoverage::load_binary(path).unwrap_or_else(|_| GlobalCoverage::new())
+    } else {
+        GlobalCoverage::new()
+    }
+}
+
+fn load_or_init_corpus_queue(path: &Path, resume: bool) -> CorpusQueue {
+    if resume && path.is_file() {
+        CorpusQueue::load_json(path).unwrap_or_else(|_| CorpusQueue::new(DEFAULT_MAX_ENTRIES))
+    } else {
+        CorpusQueue::new(DEFAULT_MAX_ENTRIES)
+    }
+}
+
+fn save_marathon_cov_checkpoints(
+    out_dir: &Path,
+    global_cov: &GlobalCoverage,
+    power_schedule: &CampaignPowerSchedule,
+    corpus_queue: &CorpusQueue,
+) -> Result<()> {
+    global_cov.save_binary(&out_dir.join("coverage_state.bin"))?;
+    atomic_write_json(&out_dir.join("coverage_summary.json"), &global_cov.summary())?;
+    atomic_write_json(&out_dir.join("power_schedule.json"), power_schedule)?;
+    corpus_queue.save_json(&out_dir.join("corpus_queue.json"))?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_wave_telemetry(
+    cfg: &ResolvedMarathonConfig,
+    runner: &Runner,
+    store: &mut RunStore,
+    global_cov: &GlobalCoverage,
+    power_schedule: &mut CampaignPowerSchedule,
+    corpus_queue: &CorpusQueue,
+    round: usize,
+    wave_name: &str,
+    wm: &WaveMetrics,
+) -> Result<()> {
+    let execs = wm.generated.max(wm.cov_execs).max(1);
+    power_schedule.record_wave(
+        wave_name,
+        execs,
+        wm.new_edges,
+        wm.rare_edges,
+        wm.findings_unique as u32,
+    );
+
+    let cov_sum = global_cov.summary();
+    if runner.has_coverage() || cov_sum.total_edges > 0 {
+        eprintln!(
+            "[cov] wave={wave_name} edges={}/{} ({:.2}%) +{} rare={} mult={:.2}x queue={}",
+            cov_sum.covered_edges,
+            cov_sum.total_edges,
+            cov_sum.coverage_pct,
+            wm.new_edges,
+            wm.rare_edges,
+            power_schedule.energy_multiplier(wave_name),
+            corpus_queue.len(),
+        );
+    }
+
+    store.append_event(&serde_json::json!({
+        "event": "marathon_round",
+        "round": round,
+        "wave": wave_name,
+        "metrics": wm,
+    }))?;
+    store.append_event(&serde_json::json!({
+        "event": "coverage",
+        "round": round,
+        "wave": wave_name,
+        "new_edges": wm.new_edges,
+        "rare_edges": wm.rare_edges,
+        "cov_execs": wm.cov_execs,
+        "summary": cov_sum,
+    }))?;
+    store.append_event(&serde_json::json!({
+        "event": "power_schedule",
+        "round": round,
+        "wave": wave_name,
+        "adaptive_energy": cfg.adaptive_energy,
+        "multiplier": power_schedule.energy_multiplier(wave_name),
+        "arms": power_schedule.report(),
+    }))?;
+
+    save_marathon_cov_checkpoints(&cfg.out, global_cov, power_schedule, corpus_queue)?;
+    store.save_checkpoint(0)?;
+    Ok(())
+}
+
+fn cross_pollinate_samples(
+    wave_name: &str,
+    samples: Vec<(String, Vec<u32>)>,
+    corpus_queue: &mut CorpusQueue,
+    donor_pool: &mut DonorPool,
+) {
+    for (src, hit_edges) in samples {
+        let _ = ingest_source_into_donors(&src, donor_pool);
+        let delta = CoverageDelta {
+            new_edges: 1,
+            exec_hit_edges: hit_edges.len() as u32,
+            ..CoverageDelta::default()
+        };
+        let _ = corpus_queue.add_seed(
+            src,
+            format!("cross:{wave_name}"),
+            Some(&delta),
+            hit_edges,
+            1_000,
+        );
+    }
+}
+
+/// Run the unified resumable multi-weapon marathon session with compiler-side SanitizerCoverage
+/// feedback, UCB1 adaptive power scheduling, and evolutionary `corpus-ast` waves.
 pub fn run_marathon(args: MarathonArgs) -> Result<()> {
     let cfg = ResolvedMarathonConfig::resolve(&args)?;
     let runner_cfg = resolve_runner_config(&cfg.tc, cfg.timeout, cfg.jobs)?;
@@ -191,6 +379,32 @@ pub fn run_marathon(args: MarathonArgs) -> Result<()> {
         cfg.resume,
         cfg.to_config_json(),
     )?;
+
+    let mut global_cov =
+        load_or_init_global_cov(&cfg.out.join("coverage_state.bin"), cfg.resume);
+    let mut power_schedule =
+        load_or_init_power_schedule(&cfg.out.join("power_schedule.json"), cfg.resume);
+    let mut corpus_queue =
+        load_or_init_corpus_queue(&cfg.out.join("corpus_queue.json"), cfg.resume);
+    let mut donor_pool = DonorPool::new();
+    if !corpus_queue.is_empty() {
+        ingest_queue_into_donors(&corpus_queue, &mut donor_pool, 256);
+    }
+
+    let mut pending_initial_corpus_seeds = if cfg.corpus_every > 0 {
+        collect_initial_seeds(
+            &cfg.corpus_dirs,
+            cfg.corpus_max_files,
+            DEFAULT_CORPUS_MAX_FILE_BYTES,
+            DEFAULT_CORPUS_SYNTH_SEEDS,
+            cfg.start_seed,
+            &mut donor_pool,
+        )?
+    } else {
+        Vec::new()
+    };
+
+    save_marathon_cov_checkpoints(&cfg.out, &global_cov, &power_schedule, &corpus_queue)?;
 
     let session_start = Instant::now();
 
@@ -214,6 +428,13 @@ pub fn run_marathon(args: MarathonArgs) -> Result<()> {
     }
 
     let runner = Runner::new(runner_cfg);
+    if runner.has_coverage() {
+        eprintln!(
+            "[marathon] SanitizerCoverage active (adaptive_energy={}, corpus_every={})",
+            cfg.adaptive_energy, cfg.corpus_every
+        );
+    }
+
     let mut session_seeds: usize = 0;
     let mut round: usize = 0;
 
@@ -230,6 +451,13 @@ pub fn run_marathon(args: MarathonArgs) -> Result<()> {
         let count_ok = remaining_budget(used) > 0;
         time_ok && count_ok
     };
+    let scale_budget = |ps: &CampaignPowerSchedule, wave_name: &str, base_size: usize| -> usize {
+        if cfg.adaptive_energy && runner.has_coverage() {
+            ps.wave_budget(wave_name, base_size)
+        } else {
+            base_size.max(1)
+        }
+    };
 
     while budget_active(session_seeds) {
         round += 1;
@@ -241,13 +469,15 @@ pub fn run_marathon(args: MarathonArgs) -> Result<()> {
         };
 
         // 1. Primary single-file campaign rotation wave.
-        let n_primary = cfg.round_size.min(remaining_budget(session_seeds));
+        let n_primary = scale_budget(&power_schedule, camp.name(), cfg.round_size)
+            .min(remaining_budget(session_seeds));
         if n_primary > 0 {
             let seed0 = store.state.next_seed;
             eprintln!(
                 "[marathon] round={round} wave=campaign({}) seed={seed0} count={n_primary}",
                 camp.name()
             );
+            let mut interesting_samples = Vec::new();
             let wm = run_hunt_wave(
                 &runner,
                 &mut store,
@@ -259,15 +489,27 @@ pub fn run_marathon(args: MarathonArgs) -> Result<()> {
                 camp_modes,
                 cfg.max_reduce_calls,
                 cfg.no_reduce,
+                Some(&mut global_cov),
+                Some(&mut interesting_samples),
             )?;
+            cross_pollinate_samples(
+                camp.name(),
+                interesting_samples,
+                &mut corpus_queue,
+                &mut donor_pool,
+            );
             session_seeds += n_primary;
-            store.append_event(&serde_json::json!({
-                "event": "marathon_round",
-                "round": round,
-                "wave": camp.name(),
-                "metrics": wm,
-            }))?;
-            store.save_checkpoint(0)?;
+            record_wave_telemetry(
+                &cfg,
+                &runner,
+                &mut store,
+                &global_cov,
+                &mut power_schedule,
+                &corpus_queue,
+                round,
+                camp.name(),
+                &wm,
+            )?;
         }
 
         // 2. Periodic native concurrency wave (`SynthConcurrency` on `native_modes`).
@@ -275,13 +517,14 @@ pub fn run_marathon(args: MarathonArgs) -> Result<()> {
             && round.is_multiple_of(cfg.conc_every)
             && budget_active(session_seeds)
         {
-            let n_conc = (cfg.round_size / 2)
-                .max(4)
+            let base = (cfg.round_size / 2).max(4);
+            let n_conc = scale_budget(&power_schedule, "synth-concurrency", base)
                 .min(remaining_budget(session_seeds));
             let seed0 = store.state.next_seed;
             eprintln!(
                 "[marathon] round={round} wave=synth-concurrency seed={seed0} count={n_conc}"
             );
+            let mut interesting_samples = Vec::new();
             let wm = run_hunt_wave(
                 &runner,
                 &mut store,
@@ -293,15 +536,27 @@ pub fn run_marathon(args: MarathonArgs) -> Result<()> {
                 &cfg.native_modes,
                 cfg.max_reduce_calls,
                 cfg.no_reduce,
+                Some(&mut global_cov),
+                Some(&mut interesting_samples),
             )?;
+            cross_pollinate_samples(
+                "synth-concurrency",
+                interesting_samples,
+                &mut corpus_queue,
+                &mut donor_pool,
+            );
             session_seeds += n_conc;
-            store.append_event(&serde_json::json!({
-                "event": "marathon_round",
-                "round": round,
-                "wave": "synth-concurrency",
-                "metrics": wm,
-            }))?;
-            store.save_checkpoint(0)?;
+            record_wave_telemetry(
+                &cfg,
+                &runner,
+                &mut store,
+                &global_cov,
+                &mut power_schedule,
+                &corpus_queue,
+                round,
+                "synth-concurrency",
+                &wm,
+            )?;
         }
 
         // 3. Periodic Profiled EMI wave on unified `synth`.
@@ -309,9 +564,9 @@ pub fn run_marathon(args: MarathonArgs) -> Result<()> {
             && round.is_multiple_of(cfg.emi_every)
             && budget_active(session_seeds)
         {
-            let n_emi = (cfg.round_size / 4)
-                .max(4)
-                .min(remaining_budget(session_seeds));
+            let base = (cfg.round_size / 4).max(4);
+            let n_emi =
+                scale_budget(&power_schedule, "emi", base).min(remaining_budget(session_seeds));
             let seed0 = store.state.next_seed;
             eprintln!(
                 "[marathon] round={round} wave=emi seed={seed0} count={n_emi} variants={}",
@@ -327,15 +582,20 @@ pub fn run_marathon(args: MarathonArgs) -> Result<()> {
                 &cfg.modes,
                 cfg.max_reduce_calls,
                 cfg.no_reduce,
+                Some(&mut global_cov),
             )?;
             session_seeds += n_emi;
-            store.append_event(&serde_json::json!({
-                "event": "marathon_round",
-                "round": round,
-                "wave": "emi",
-                "metrics": wm,
-            }))?;
-            store.save_checkpoint(0)?;
+            record_wave_telemetry(
+                &cfg,
+                &runner,
+                &mut store,
+                &global_cov,
+                &mut power_schedule,
+                &corpus_queue,
+                round,
+                "emi",
+                &wm,
+            )?;
         }
 
         // 4. Periodic Metamorphic M1..M7 wave (with automatic metamorphic reduction).
@@ -343,9 +603,9 @@ pub fn run_marathon(args: MarathonArgs) -> Result<()> {
             && round.is_multiple_of(cfg.meta_every)
             && budget_active(session_seeds)
         {
-            let n_meta = (cfg.round_size / 4)
-                .max(4)
-                .min(remaining_budget(session_seeds));
+            let base = (cfg.round_size / 4).max(4);
+            let n_meta =
+                scale_budget(&power_schedule, "meta", base).min(remaining_budget(session_seeds));
             let seed0 = store.state.next_seed;
             eprintln!("[marathon] round={round} wave=meta seed={seed0} count={n_meta}");
             let wm = run_meta_wave(
@@ -361,15 +621,20 @@ pub fn run_marathon(args: MarathonArgs) -> Result<()> {
                 0,
                 cfg.max_reduce_calls,
                 cfg.no_reduce,
+                Some(&mut global_cov),
             )?;
             session_seeds += n_meta;
-            store.append_event(&serde_json::json!({
-                "event": "marathon_round",
-                "round": round,
-                "wave": "meta",
-                "metrics": wm,
-            }))?;
-            store.save_checkpoint(0)?;
+            record_wave_telemetry(
+                &cfg,
+                &runner,
+                &mut store,
+                &global_cov,
+                &mut power_schedule,
+                &corpus_queue,
+                round,
+                "meta",
+                &wm,
+            )?;
         }
 
         // 5. Periodic 4-file AST incremental warm-vs-cold wave.
@@ -377,9 +642,9 @@ pub fn run_marathon(args: MarathonArgs) -> Result<()> {
             && round.is_multiple_of(cfg.inc_every)
             && budget_active(session_seeds)
         {
-            let n_inc = (cfg.round_size / 8)
-                .max(2)
-                .min(remaining_budget(session_seeds));
+            let base = (cfg.round_size / 8).max(2);
+            let n_inc =
+                scale_budget(&power_schedule, "inc", base).min(remaining_budget(session_seeds));
             let seed0 = store.state.next_seed;
             eprintln!(
                 "[marathon] round={round} wave=inc seed={seed0} count={n_inc} edits={}",
@@ -395,15 +660,74 @@ pub fn run_marathon(args: MarathonArgs) -> Result<()> {
                 &cfg.inc_modes,
                 cfg.inc_dev_run,
                 cfg.no_reduce,
+                Some(&mut global_cov),
             )?;
             session_seeds += n_inc;
-            store.append_event(&serde_json::json!({
-                "event": "marathon_round",
-                "round": round,
-                "wave": "inc",
-                "metrics": wm,
-            }))?;
-            store.save_checkpoint(0)?;
+            record_wave_telemetry(
+                &cfg,
+                &runner,
+                &mut store,
+                &global_cov,
+                &mut power_schedule,
+                &corpus_queue,
+                round,
+                "inc",
+                &wm,
+            )?;
+        }
+
+        // 6. Periodic coverage-guided evolutionary `tree-sitter-blood` corpus AST wave.
+        if cfg.corpus_every > 0
+            && round.is_multiple_of(cfg.corpus_every)
+            && budget_active(session_seeds)
+        {
+            let base = (cfg.round_size / 2).max(8);
+            let n_corpus = scale_budget(&power_schedule, "corpus-ast", base)
+                .min(remaining_budget(session_seeds));
+            let seed0 = store.state.next_seed;
+            let remaining_wall = cfg.duration_sec.map(|d| {
+                d.saturating_sub(session_start.elapsed().as_secs())
+                    .max(1)
+            });
+            eprintln!(
+                "[marathon] round={round} wave=corpus-ast seed={seed0} budget={n_corpus} queue={}",
+                corpus_queue.len()
+            );
+            let wave_cfg = CorpusWaveConfig {
+                seed: seed0,
+                budget: Some(n_corpus),
+                duration_sec: remaining_wall,
+                workers: cfg.workers,
+                havoc_steps: 3,
+                modes: cfg.modes.clone(),
+                rss_limit_mb: DEFAULT_CORPUS_RSS_LIMIT_MB,
+                max_reduce_calls: cfg.max_reduce_calls,
+                no_reduce: cfg.no_reduce,
+                out_dir: cfg.out.clone(),
+                warmup_limit: 32,
+            };
+            let initial_slice = std::mem::take(&mut pending_initial_corpus_seeds);
+            let c_res = run_corpus_wave(
+                &runner,
+                &mut store,
+                &mut global_cov,
+                &mut corpus_queue,
+                &mut donor_pool,
+                &initial_slice,
+                &wave_cfg,
+            )?;
+            session_seeds += (c_res.mutants_evaluated as usize).max(1).min(n_corpus);
+            record_wave_telemetry(
+                &cfg,
+                &runner,
+                &mut store,
+                &global_cov,
+                &mut power_schedule,
+                &corpus_queue,
+                round,
+                "corpus-ast",
+                &c_res.metrics,
+            )?;
         }
     }
 
@@ -412,12 +736,27 @@ pub fn run_marathon(args: MarathonArgs) -> Result<()> {
         "rounds": round,
         "session_seeds": session_seeds,
         "session_elapsed_ms": session_start.elapsed().as_millis(),
+        "coverage": global_cov.summary(),
+        "power_schedule": power_schedule.report(),
     }))?;
+    save_marathon_cov_checkpoints(&cfg.out, &global_cov, &power_schedule, &corpus_queue)?;
     store.save_checkpoint(0)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&store.build_summary_json(&store.state))?
-    );
+    let mut summary = store.build_summary_json(&store.state);
+    if let Some(obj) = summary.as_object_mut() {
+        obj.insert(
+            "coverage".into(),
+            serde_json::to_value(global_cov.summary())?,
+        );
+        obj.insert(
+            "power_schedule".into(),
+            serde_json::to_value(power_schedule.report())?,
+        );
+        obj.insert(
+            "corpus_queue_len".into(),
+            serde_json::json!(corpus_queue.len()),
+        );
+    }
+    println!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(())
 }
 
@@ -474,6 +813,10 @@ mod tests {
         assert_eq!(cfg.emi_every, 3);
         assert_eq!(cfg.meta_every, 4);
         assert_eq!(cfg.inc_every, 4);
+        assert_eq!(cfg.corpus_every, 3);
+        assert_eq!(cfg.corpus_max_files, 192);
+        assert!(cfg.corpus_dirs.is_empty());
+        assert!(cfg.adaptive_energy);
         assert!(!cfg.run_blowup);
         assert_eq!(cfg.duration_sec, Some(3600));
         assert_eq!(cfg.count, None);
@@ -487,6 +830,7 @@ mod tests {
             &cfg_file,
             r#"{
                 "toolchain": "/from/json/latest.json",
+                "cov_toolchain": "/from/json/latest-cov.json",
                 "work_root": "/from/json/work",
                 "duration": 1800,
                 "count": 500,
@@ -496,6 +840,10 @@ mod tests {
                 "emi_every": 5,
                 "meta_every": 6,
                 "inc_every": 7,
+                "corpus_dir": ["/from/json/ex1", "/from/json/ex2"],
+                "corpus_every": 4,
+                "corpus_max_files": 96,
+                "adaptive_energy": true,
                 "run_blowup": true,
                 "out": "/from/json/out"
             }"#,
@@ -511,6 +859,7 @@ mod tests {
             "120",
             "--work-root",
             "/from/cli/work",
+            "--no-adaptive-energy",
             "--resume",
         ])
         .expect("parse marathon with config");
@@ -522,12 +871,17 @@ mod tests {
         // CLI overrides JSON:
         assert_eq!(cfg.duration_sec, Some(120));
         assert_eq!(cfg.tc.work_root, Some(PathBuf::from("/from/cli/work")));
+        assert!(!cfg.adaptive_energy);
         assert!(cfg.resume);
 
         // JSON overrides defaults:
         assert_eq!(
             cfg.tc.toolchain,
             Some(PathBuf::from("/from/json/latest.json"))
+        );
+        assert_eq!(
+            cfg.tc.cov_toolchain,
+            Some(PathBuf::from("/from/json/latest-cov.json"))
         );
         assert_eq!(cfg.count, Some(500));
         assert_eq!(
@@ -539,6 +893,15 @@ mod tests {
         assert_eq!(cfg.emi_every, 5);
         assert_eq!(cfg.meta_every, 6);
         assert_eq!(cfg.inc_every, 7);
+        assert_eq!(
+            cfg.corpus_dirs,
+            vec![
+                PathBuf::from("/from/json/ex1"),
+                PathBuf::from("/from/json/ex2"),
+            ]
+        );
+        assert_eq!(cfg.corpus_every, 4);
+        assert_eq!(cfg.corpus_max_files, 96);
         assert!(cfg.run_blowup);
         assert_eq!(cfg.out, PathBuf::from("/from/json/out"));
     }

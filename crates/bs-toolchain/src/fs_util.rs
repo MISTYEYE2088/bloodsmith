@@ -12,6 +12,11 @@ use std::os::unix::fs::PermissionsExt;
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Returns a process-unique monotonic sequence number for temporary filenames.
+pub(crate) fn next_tmp_seq() -> u64 {
+    TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Returns `true` when `path` is `/tmp` or resides underneath `/tmp`.
 pub(crate) fn is_tmp_path(path: &Path) -> bool {
     path.starts_with(Path::new("/tmp"))

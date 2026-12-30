@@ -2,6 +2,7 @@
 
 mod blowup;
 mod cli;
+mod corpus_cmd;
 mod hunt_cmd;
 mod io;
 mod marathon;
@@ -223,6 +224,8 @@ fn main() -> Result<()> {
             )?;
             Ok(())
         }
+
+        Command::HuntCorpus(args) => corpus_cmd::run_hunt_corpus(args),
 
         Command::Marathon(args) => marathon::run_marathon(*args),
 

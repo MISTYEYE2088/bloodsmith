@@ -2,12 +2,13 @@
 //! hunting (`hunt-inc`), and offline 9-pass AST reduction (`reduce`).
 
 use crate::cli::{parse_finding_kind, parse_modes};
-use crate::io::{FindingJsonArtifact, RunStore};
+use crate::io::{atomic_write_json, FindingJsonArtifact, RunStore};
 use anyhow::{bail, Context, Result};
 use bs_ast::{render_batch, CaseUnit, MultiFileScenario, Program};
+use bs_cov::{CoverageSnapshot, GlobalCoverage};
 use bs_exec::{
-    analyze_slot, extract_rejected_slots, summarize_slot_outcomes, FindingKind, ModeRun,
-    OracleMode, Outcome, Runner, RunnerConfig,
+    analyze_slot, extract_rejected_slots, summarize_slot_outcomes, CheckResult, FindingKind,
+    ModeRun, OracleMode, Outcome, Runner, RunnerConfig,
 };
 use bs_gen::emi::{instrument_for_emi_probe, mutate_emi_variant};
 use bs_gen::inc_ast::generate_inc_ast_scenario;
@@ -15,14 +16,14 @@ use bs_gen::synth::{synthesize_program, SynthProfile};
 use bs_gen::{generate_case, Campaign};
 use bs_reduce::{reduce_case, reduce_inc_scenario, reduce_program_with_oracle};
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Summary metrics returned by each hunting wave (shared by standalone commands and `marathon`).
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WaveMetrics {
     pub generated: u64,
     pub accepted: u64,
@@ -33,6 +34,100 @@ pub struct WaveMetrics {
     pub findings_total: u64,
     pub findings_unique: u64,
     pub elapsed_ms: u128,
+    #[serde(default)]
+    pub new_edges: u32,
+    #[serde(default)]
+    pub rare_edges: u32,
+    #[serde(default)]
+    pub cov_execs: u64,
+}
+
+/// Observe a slice of SanitizerCoverage snapshots into `global_cov`, accumulating
+/// `new_edges`, `rare_edges`, and `cov_execs` into `metrics`.
+///
+/// Returns `(batch_new_edges, batch_rare_edges, merged_hit_edges)` where `merged_hit_edges`
+/// is populated whenever `batch_new_edges > 0` for cross-pollination into `CorpusQueue`.
+pub fn observe_cov_snapshots(
+    global_cov: &mut GlobalCoverage,
+    snapshots: &[CoverageSnapshot],
+    metrics: &mut WaveMetrics,
+) -> (u32, u32, Vec<u32>) {
+    let mut batch_new = 0u32;
+    let mut batch_rare = 0u32;
+    for snap in snapshots {
+        let delta = global_cov.observe(snap);
+        batch_new = batch_new.saturating_add(delta.new_edges);
+        batch_rare = batch_rare.saturating_add(delta.rare_edges);
+        metrics.new_edges = metrics.new_edges.saturating_add(delta.new_edges);
+        metrics.rare_edges = metrics.rare_edges.saturating_add(delta.rare_edges);
+        metrics.cov_execs = metrics.cov_execs.saturating_add(1);
+    }
+    let mut merged_edges = Vec::new();
+    if batch_new > 0 {
+        for snap in snapshots {
+            merged_edges.extend(snap.hit_edges());
+        }
+        merged_edges.sort_unstable();
+        merged_edges.dedup();
+    }
+    (batch_new, batch_rare, merged_edges)
+}
+
+/// Evaluate a typed `Program` across `modes`, capturing `blood-cov` snapshots on `check` and
+/// the first oracle mode whenever `runner.has_coverage()` is enabled.
+pub(crate) fn evaluate_program_with_coverage(
+    runner: &Runner,
+    program: &Program,
+    modes: &[OracleMode],
+) -> Result<(CheckResult, Vec<ModeRun>, Vec<CoverageSnapshot>)> {
+    if !runner.has_coverage() {
+        let (ck, runs) = runner.evaluate_program(program, modes)?;
+        return Ok((ck, runs, Vec::new()));
+    }
+    let src = program.render_standalone();
+    let tmp = runner.make_temp_dir().context("create temp dir")?;
+    let workdir = tmp.path().join("pkg");
+    let db = tmp.path().join("db");
+    Runner::write_package(&workdir, "bs_eval", &src)?;
+
+    let mut snaps = Vec::new();
+    let (check, check_snap) =
+        runner.run_check_with_coverage(&workdir, &db, false, runner.config().timeout_sec + 15)?;
+    if let Some(s) = check_snap {
+        snaps.push(s);
+    }
+    if !check.ok {
+        return Ok((check, Vec::new(), snaps));
+    }
+
+    let mut runs = Vec::with_capacity(modes.len());
+    for (idx, &m) in modes.iter().enumerate() {
+        if idx == 0 {
+            let (run, mode_snap) = runner.run_mode_with_coverage(&workdir, &db, m, 1)?;
+            if let Some(s) = mode_snap {
+                snaps.push(s);
+            }
+            runs.push(run);
+        } else {
+            runs.push(runner.run_mode(&workdir, &db, m, 1)?);
+        }
+    }
+    Ok((check, runs, snaps))
+}
+
+pub(crate) fn load_or_init_cov(out_dir: &Path, resume: bool) -> GlobalCoverage {
+    let cov_path = out_dir.join("coverage_state.bin");
+    if resume && cov_path.is_file() {
+        GlobalCoverage::load_binary(&cov_path).unwrap_or_else(|_| GlobalCoverage::new())
+    } else {
+        GlobalCoverage::new()
+    }
+}
+
+pub(crate) fn save_cov_files(out_dir: &Path, global_cov: &GlobalCoverage) -> Result<()> {
+    global_cov.save_binary(&out_dir.join("coverage_state.bin"))?;
+    atomic_write_json(&out_dir.join("coverage_summary.json"), &global_cov.summary())?;
+    Ok(())
 }
 
 const EMI_PROFILES: &[SynthProfile] = &[
@@ -77,6 +172,9 @@ pub fn run_hunt(
     });
     let mut store = RunStore::open(&out_dir, &compiler, start_seed, resume, config_json)?;
     let runner = Runner::new(runner_cfg);
+    let mut global_cov = runner
+        .has_coverage()
+        .then(|| load_or_init_cov(&out_dir, resume));
 
     let seed0 = store.state.next_seed;
     let metrics = run_hunt_wave(
@@ -90,8 +188,13 @@ pub fn run_hunt(
         &modes,
         max_reduce_calls,
         no_reduce,
+        global_cov.as_mut(),
+        None,
     )?;
 
+    if let Some(ref gcov) = global_cov {
+        save_cov_files(&out_dir, gcov)?;
+    }
     store.append_event(&serde_json::json!({
         "event": "finished",
         "campaign": campaign.name(),
@@ -106,6 +209,11 @@ pub fn run_hunt(
 }
 
 /// Execute one batched hunting wave against `runner` and persist findings/checkpoints to `store`.
+///
+/// When `global_cov` is `Some` and `runner.has_coverage()` is enabled, captures compiler-side
+/// SanitizerCoverage snapshots on `check` and the first oracle mode of each batch, updates
+/// `WaveMetrics.{new_edges, rare_edges, cov_execs}`, and optionally collects up to 4 interesting
+/// `(standalone_source, hit_edges)` samples for cross-pollination into `CorpusQueue` / `DonorPool`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_hunt_wave(
     runner: &Runner,
@@ -118,6 +226,8 @@ pub fn run_hunt_wave(
     modes: &[OracleMode],
     max_reduce_calls: usize,
     no_reduce: bool,
+    mut global_cov: Option<&mut GlobalCoverage>,
+    mut interesting_samples: Option<&mut Vec<(String, Vec<u32>)>>,
 ) -> Result<WaveMetrics> {
     if count == 0 {
         return Ok(WaveMetrics::default());
@@ -152,6 +262,20 @@ pub fn run_hunt_wave(
             total.crashed += res.crashed;
             total.values += res.values;
             total.traps += res.traps;
+
+            if let Some(ref mut gcov) = global_cov {
+                let (batch_new, _batch_rare, merged_edges) =
+                    observe_cov_snapshots(gcov, &res.cov_snapshots, &mut total);
+                if batch_new > 0 {
+                    if let (Some(ref mut samples), Some(src)) =
+                        (interesting_samples.as_mut(), res.sample_source)
+                    {
+                        if samples.len() < 4 {
+                            samples.push((src, merged_edges));
+                        }
+                    }
+                }
+            }
 
             store.state.total_generated += res.generated;
             store.state.total_accepted += res.accepted;
@@ -288,6 +412,8 @@ struct BatchOutcome {
     traps: u64,
     max_seed_exclusive: u64,
     findings: Vec<CandidateFinding>,
+    cov_snapshots: Vec<CoverageSnapshot>,
+    sample_source: Option<String>,
 }
 
 fn eval_seed_batch(
@@ -313,10 +439,16 @@ fn eval_seed_batch(
     let db = tmp.path().join("db");
     let batch_src = render_batch(&units);
     Runner::write_package(&pkg, "bsfuzz", &batch_src)?;
-    let check = runner.run_check(&pkg, &db, true, check_wall)?;
+    let (check, check_snap) = runner.run_check_with_coverage(&pkg, &db, true, check_wall)?;
+    if let Some(snap) = check_snap {
+        out.cov_snapshots.push(snap);
+    }
 
     if check.ok {
         out.accepted += units.len() as u64;
+        if out.sample_source.is_none() {
+            out.sample_source = units.first().map(CaseUnit::render_standalone);
+        }
         eval_checked_batch(runner, &pkg, &db, &units, modes, &mut out)?;
         return Ok(out);
     }
@@ -338,9 +470,15 @@ fn eval_seed_batch(
             let pkg2 = tmp2.path().join("pkg");
             let db2 = tmp2.path().join("db");
             Runner::write_package(&pkg2, "bsfuzz", &render_batch(&good_units))?;
-            let ck2 = runner.run_check(&pkg2, &db2, true, check_wall)?;
+            let (ck2, ck2_snap) = runner.run_check_with_coverage(&pkg2, &db2, true, check_wall)?;
+            if let Some(snap) = ck2_snap {
+                out.cov_snapshots.push(snap);
+            }
             if ck2.ok {
                 out.accepted += good_units.len() as u64;
+                if out.sample_source.is_none() {
+                    out.sample_source = good_units.first().map(CaseUnit::render_standalone);
+                }
                 eval_checked_batch(runner, &pkg2, &db2, &good_units, modes, &mut out)?;
                 return Ok(out);
             }
@@ -348,6 +486,9 @@ fn eval_seed_batch(
             let mut accepted = Vec::new();
             bisect_check_units(runner, &good_units, check_wall, &mut accepted, &mut out)?;
             if !accepted.is_empty() {
+                if out.sample_source.is_none() {
+                    out.sample_source = accepted.first().map(CaseUnit::render_standalone);
+                }
                 run_repacked_accepted(runner, &accepted, modes, check_wall, &mut out)?;
             }
             return Ok(out);
@@ -358,6 +499,9 @@ fn eval_seed_batch(
     let mut accepted = Vec::new();
     bisect_check_units(runner, &units, check_wall, &mut accepted, &mut out)?;
     if !accepted.is_empty() {
+        if out.sample_source.is_none() {
+            out.sample_source = accepted.first().map(CaseUnit::render_standalone);
+        }
         run_repacked_accepted(runner, &accepted, modes, check_wall, &mut out)?;
     }
     Ok(out)
@@ -461,8 +605,16 @@ fn eval_checked_batch(
     out: &mut BatchOutcome,
 ) -> Result<()> {
     let mut runs = Vec::with_capacity(modes.len());
-    for &mode in modes {
-        runs.push(runner.run_mode(pkg, db, mode, units.len())?);
+    for (idx, &mode) in modes.iter().enumerate() {
+        if idx == 0 {
+            let (run, mode_snap) = runner.run_mode_with_coverage(pkg, db, mode, units.len())?;
+            if let Some(snap) = mode_snap {
+                out.cov_snapshots.push(snap);
+            }
+            runs.push(run);
+        } else {
+            runs.push(runner.run_mode(pkg, db, mode, units.len())?);
+        }
     }
 
     let batch_infra_issue = units.len() > 1 && has_batch_wide_failure(&runs);
@@ -652,6 +804,9 @@ pub fn run_hunt_emi(
     });
     let mut store = RunStore::open(&out_dir, &compiler, start_seed, resume, config_json)?;
     let runner = Runner::new(runner_cfg);
+    let mut global_cov = runner
+        .has_coverage()
+        .then(|| load_or_init_cov(&out_dir, resume));
 
     let seed0 = store.state.next_seed;
     let metrics = run_emi_wave(
@@ -664,8 +819,12 @@ pub fn run_hunt_emi(
         &modes,
         max_reduce_calls,
         no_reduce,
+        global_cov.as_mut(),
     )?;
 
+    if let Some(ref gcov) = global_cov {
+        save_cov_files(&out_dir, gcov)?;
+    }
     store.append_event(&serde_json::json!({
         "event": "finished",
         "campaign": "emi",
@@ -692,6 +851,7 @@ pub fn run_emi_wave(
     modes: &[OracleMode],
     max_reduce_calls: usize,
     no_reduce: bool,
+    mut global_cov: Option<&mut GlobalCoverage>,
 ) -> Result<WaveMetrics> {
     if count == 0 {
         return Ok(WaveMetrics::default());
@@ -723,6 +883,9 @@ pub fn run_emi_wave(
             total.crashed += res.crashed;
             total.values += res.values;
             total.traps += res.traps;
+            if let Some(ref mut gcov) = global_cov {
+                let _ = observe_cov_snapshots(gcov, &res.cov_snapshots, &mut total);
+            }
 
             store.state.total_generated += res.generated;
             store.state.total_accepted += res.accepted;
@@ -840,6 +1003,7 @@ struct EmiSeedResult {
     values: u64,
     traps: u64,
     hits: Vec<EmiHit>,
+    cov_snapshots: Vec<CoverageSnapshot>,
 }
 
 fn eval_emi_seed(
@@ -859,9 +1023,11 @@ fn eval_emi_seed(
         values: 0,
         traps: 0,
         hits: Vec::new(),
+        cov_snapshots: Vec::new(),
     };
 
-    let (orig_ck, orig_runs) = runner.evaluate_program(&orig, modes)?;
+    let (orig_ck, orig_runs, orig_snaps) = evaluate_program_with_coverage(runner, &orig, modes)?;
+    res.cov_snapshots.extend(orig_snaps);
     if !orig_ck.ok {
         if orig_ck.crashed {
             res.crashed += 1;
@@ -940,7 +1106,9 @@ fn eval_emi_seed(
             continue;
         }
         res.generated += 1;
-        let (var_ck, var_runs) = runner.evaluate_program(&variant_prog, modes)?;
+        let (var_ck, var_runs, var_snaps) =
+            evaluate_program_with_coverage(runner, &variant_prog, modes)?;
+        res.cov_snapshots.extend(var_snaps);
         if !var_ck.ok {
             if var_ck.crashed {
                 res.crashed += 1;
@@ -1170,6 +1338,9 @@ pub fn run_hunt_inc(
     });
     let mut store = RunStore::open(&out_dir, &compiler, start_seed, resume, config_json)?;
     let runner = Runner::new(runner_cfg);
+    let mut global_cov = runner
+        .has_coverage()
+        .then(|| load_or_init_cov(&out_dir, resume));
 
     let seed0 = store.state.next_seed;
     let metrics = run_inc_wave(
@@ -1182,8 +1353,12 @@ pub fn run_hunt_inc(
         &modes,
         check_dev_run,
         no_reduce,
+        global_cov.as_mut(),
     )?;
 
+    if let Some(ref gcov) = global_cov {
+        save_cov_files(&out_dir, gcov)?;
+    }
     store.append_event(&serde_json::json!({
         "event": "finished",
         "campaign": "inc",
@@ -1209,6 +1384,7 @@ pub fn run_inc_wave(
     modes: &[OracleMode],
     check_dev_run: bool,
     no_reduce: bool,
+    mut global_cov: Option<&mut GlobalCoverage>,
 ) -> Result<WaveMetrics> {
     if count == 0 {
         return Ok(WaveMetrics::default());
@@ -1238,6 +1414,9 @@ pub fn run_inc_wave(
             total.accepted += res.steps_ok;
             total.values += res.values;
             total.traps += res.traps;
+            if let Some(ref mut gcov) = global_cov {
+                let _ = observe_cov_snapshots(gcov, &res.cov_snapshots, &mut total);
+            }
 
             store.state.total_generated += res.steps_total;
             store.state.total_accepted += res.steps_ok;
@@ -1364,6 +1543,7 @@ struct IncSeedResult {
     values: u64,
     traps: u64,
     hits: Vec<IncHit>,
+    cov_snapshots: Vec<CoverageSnapshot>,
 }
 
 fn eval_inc_seed(
@@ -1381,6 +1561,7 @@ fn eval_inc_seed(
         values: 0,
         traps: 0,
         hits: Vec::new(),
+        cov_snapshots: Vec::new(),
     };
 
     let tmp = runner.make_temp_dir()?;
@@ -1428,7 +1609,15 @@ fn eval_inc_seed(
             }
             let cold_db = cold_tmp.path().join(format!("cold_db_{}", mode.name()));
             let warm_run = runner.run_mode_opts(&warm_pkg, warm_db, mode, 1, false, false)?;
-            let cold_run = runner.run_mode_opts(&cold_pkg, &cold_db, mode, 1, true, true)?;
+            let cold_run = if mi == 0 && runner.has_coverage() {
+                let (run, snap) = runner.run_mode_with_coverage(&cold_pkg, &cold_db, mode, 1)?;
+                if let Some(s) = snap {
+                    res.cov_snapshots.push(s);
+                }
+                run
+            } else {
+                runner.run_mode_opts(&cold_pkg, &cold_db, mode, 1, true, true)?
+            };
             let warm_out = warm_run.outcomes.first().cloned().unwrap_or(Outcome::Missing);
             let cold_out = cold_run.outcomes.first().cloned().unwrap_or(Outcome::Missing);
             let warm_detail = warm_run.raw_details.first().cloned().unwrap_or_default();
@@ -1744,5 +1933,27 @@ mod tests {
         };
         assert_eq!(extract_first_diag(&ck.diagnostics), "ICE: solver panic");
         assert_eq!(extract_first_diag(&[]), "unknown");
+    }
+
+    #[test]
+    fn observe_cov_snapshots_updates_wave_metrics_and_returns_merged_edges() {
+        let mut gcov = GlobalCoverage::new();
+        let mut metrics = WaveMetrics::default();
+
+        let s1 = CoverageSnapshot::from_hit_edges(128, &[1, 5, 10]);
+        let s2 = CoverageSnapshot::from_hit_edges(128, &[5, 20, 128]);
+        let (new1, rare1, merged1) = observe_cov_snapshots(&mut gcov, &[s1.clone(), s2], &mut metrics);
+        assert_eq!(new1, 5);
+        assert_eq!(rare1, 6);
+        assert_eq!(merged1, vec![1, 5, 10, 20, 128]);
+        assert_eq!(metrics.new_edges, 5);
+        assert_eq!(metrics.rare_edges, 6);
+        assert_eq!(metrics.cov_execs, 2);
+
+        // Re-observing already-covered snapshot reports 0 new edges and empty merged vector.
+        let (new2, _rare2, merged2) = observe_cov_snapshots(&mut gcov, &[s1], &mut metrics);
+        assert_eq!(new2, 0);
+        assert!(merged2.is_empty());
+        assert_eq!(metrics.cov_execs, 3);
     }
 }

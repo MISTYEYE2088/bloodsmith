@@ -11,11 +11,15 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 bs-ast = { path = "../bs-ast" }
+bs-corpus = { path = "../bs-corpus" }
+bs-cov = { path = "../bs-cov" }
 bs-exec = { path = "../bs-exec" }
 bs-gen = { path = "../bs-gen" }
 bs-reduce = { path = "../bs-reduce" }
 bs-toolchain = { path = "../bs-toolchain" }
 clap.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true

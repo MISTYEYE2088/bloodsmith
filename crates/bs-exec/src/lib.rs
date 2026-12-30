@@ -204,6 +204,10 @@ pub struct RunnerConfig {
     pub std_store: Option<PathBuf>,
     pub blood_cc: Option<PathBuf>,
     pub work_root: Option<PathBuf>,
+    /// Optional SanitizerCoverage-instrumented Blood compiler binary (`blood-cov`).
+    pub cov_compiler: Option<PathBuf>,
+    /// When set on a coverage-traced runner, writes `BSCOV001` edge bitsets here.
+    pub cov_out: Option<PathBuf>,
     pub timeout_sec: u64,
     pub jobs: usize,
 }
@@ -215,6 +219,8 @@ impl Default for RunnerConfig {
             std_store: None,
             blood_cc: None,
             work_root: None,
+            cov_compiler: None,
+            cov_out: None,
             timeout_sec: 20,
             jobs: 2,
         }
@@ -234,6 +240,8 @@ impl RunnerConfig {
             std_store: manifest.std_store.clone(),
             blood_cc: manifest.blood_cc.clone(),
             work_root,
+            cov_compiler: manifest.cov_compiler_bin.clone(),
+            cov_out: None,
             timeout_sec,
             jobs,
         }
@@ -444,6 +452,10 @@ impl Runner {
         if let Some(cc) = &self.cfg.blood_cc {
             cmd.env("BLOOD_CC", cc);
         }
+        cmd.env_remove(bs_toolchain::COV_OUT_ENV);
+        if let Some(cov_out) = &self.cfg.cov_out {
+            cmd.env(bs_toolchain::COV_OUT_ENV, cov_out);
+        }
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
@@ -453,6 +465,65 @@ impl Runner {
         }
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         cmd
+    }
+
+    /// Returns `true` when a SanitizerCoverage-instrumented compiler (`cov_compiler`) is configured.
+    pub fn has_coverage(&self) -> bool {
+        self.cfg.cov_compiler.is_some()
+    }
+
+    /// Returns a derived `Runner` targeting `cov_compiler` with `BLOODSMITH_COV_OUT` directed
+    /// to `cov_out` (auto-selecting a sibling `std-store` beside `cov_compiler` when present).
+    pub fn with_cov_output(&self, cov_out: PathBuf) -> Option<Runner> {
+        let cov_bin = self.cfg.cov_compiler.as_ref()?;
+        let mut cfg = self.cfg.clone();
+        cfg.compiler = cov_bin.clone();
+        if let Some(parent) = cov_bin.parent() {
+            let sibling_store = parent.join("std-store");
+            if sibling_store.exists() {
+                cfg.std_store = Some(sibling_store);
+            }
+        }
+        cfg.cov_out = Some(cov_out);
+        Some(Runner::new(cfg))
+    }
+
+    /// Run `blood check` using `cov_compiler` (when configured) and capture its `BSCOV001` snapshot.
+    pub fn run_check_with_coverage(
+        &self,
+        workdir: &Path,
+        db: &Path,
+        all_errors: bool,
+        wall_sec: u64,
+    ) -> Result<(CheckResult, Option<bs_cov::CoverageSnapshot>)> {
+        if !self.has_coverage() {
+            return Ok((self.run_check(workdir, db, all_errors, wall_sec)?, None));
+        }
+        let cov_tmp = self.make_temp_dir().context("cov check temp dir")?;
+        let cov_path = cov_tmp.path().join("cov.bin");
+        let cov_runner = self.with_cov_output(cov_path.clone()).expect("has_coverage checked");
+        let res = cov_runner.run_check(workdir, db, all_errors, wall_sec)?;
+        let snap = bs_cov::CoverageSnapshot::read_file(&cov_path).ok();
+        Ok((res, snap))
+    }
+
+    /// Run any `OracleMode` using `cov_compiler` (when configured) and capture its `BSCOV001` snapshot.
+    pub fn run_mode_with_coverage(
+        &self,
+        workdir: &Path,
+        db: &Path,
+        mode: OracleMode,
+        slot_count: usize,
+    ) -> Result<(ModeRun, Option<bs_cov::CoverageSnapshot>)> {
+        if !self.has_coverage() {
+            return Ok((self.run_mode(workdir, db, mode, slot_count)?, None));
+        }
+        let cov_tmp = self.make_temp_dir().context("cov mode temp dir")?;
+        let cov_path = cov_tmp.path().join("cov.bin");
+        let cov_runner = self.with_cov_output(cov_path.clone()).expect("has_coverage checked");
+        let res = cov_runner.run_mode(workdir, db, mode, slot_count)?;
+        let snap = bs_cov::CoverageSnapshot::read_file(&cov_path).ok();
+        Ok((res, snap))
     }
 
     fn base_cmd(&self, workdir: &Path, db: &Path, extra_env: &[(&str, &str)], all_errors: bool) -> Command {
@@ -798,6 +869,10 @@ impl Runner {
         }
         if let Some(cc) = &self.cfg.blood_cc {
             cmd.env("BLOOD_CC", cc);
+        }
+        cmd.env_remove(bs_toolchain::COV_OUT_ENV);
+        if let Some(cov_out) = &self.cfg.cov_out {
+            cmd.env(bs_toolchain::COV_OUT_ENV, cov_out);
         }
         cmd.arg("--db").arg(&ir_db).arg("build");
         match mode {

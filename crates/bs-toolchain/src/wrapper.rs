@@ -12,7 +12,7 @@ use std::time::Duration;
 use std::os::unix::fs::PermissionsExt;
 
 const CLANG_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
-const WRAPPER_DIR_NAME: &str = "wrappers";
+pub(crate) const WRAPPER_DIR_NAME: &str = "wrappers";
 const WRAPPER_BIN_NAME: &str = "bloodsmith-clang";
 
 /// Returns a vendor-lowercased target triple when the vendor segment (index 1
@@ -54,7 +54,7 @@ pub fn ensure_asan_clang_wrapper(cache_root: &Path) -> Result<Option<PathBuf>> {
     ensure_asan_clang_wrapper_for_triple(cache_root, &triple)
 }
 
-fn probe_clang_dumpmachine() -> Result<String> {
+pub(crate) fn probe_clang_dumpmachine() -> Result<String> {
     let mut cmd = Command::new("clang");
     cmd.arg("-dumpmachine");
     let out = run_command_with_timeout(&mut cmd, CLANG_PROBE_TIMEOUT, "clang -dumpmachine")
@@ -95,7 +95,7 @@ pub(crate) fn ensure_asan_clang_wrapper_for_triple(
     Ok(Some(wrapper_path))
 }
 
-fn is_wrapper_up_to_date(path: &Path, expected_bytes: &[u8]) -> bool {
+pub(crate) fn is_wrapper_up_to_date(path: &Path, expected_bytes: &[u8]) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
@@ -109,11 +109,11 @@ fn is_wrapper_up_to_date(path: &Path, expected_bytes: &[u8]) -> bool {
     fs::read(path).is_ok_and(|existing| existing == expected_bytes)
 }
 
-fn shell_single_quote(value: &str) -> String {
+pub(crate) fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
-fn vendor_unknown_triple(host_triple: &str) -> String {
+pub(crate) fn vendor_unknown_triple(host_triple: &str) -> String {
     let mut parts: Vec<&str> = host_triple.split('-').collect();
     if parts.len() >= 3 {
         parts[1] = "unknown";
@@ -123,7 +123,7 @@ fn vendor_unknown_triple(host_triple: &str) -> String {
     }
 }
 
-fn vendorless_triple(host_triple: &str) -> String {
+pub(crate) fn vendorless_triple(host_triple: &str) -> String {
     let parts: Vec<&str> = host_triple.split('-').collect();
     if parts.len() >= 4 {
         let mut short = Vec::with_capacity(parts.len() - 1);

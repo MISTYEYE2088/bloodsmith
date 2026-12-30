@@ -2,6 +2,7 @@
 
 use crate::fs_util::{atomic_write_file, is_executable_file};
 use crate::process::{format_failure_diagnostics, run_command_with_timeout};
+use crate::sancov::COV_OUT_ENV;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -21,6 +22,8 @@ pub struct ToolchainManifest {
     pub blood_version: String,
     pub built_unix_sec: u64,
     pub compiler_bin: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cov_compiler_bin: Option<PathBuf>,
     pub std_store: Option<PathBuf>,
     pub blood_cc: Option<PathBuf>,
     pub db_dir: PathBuf,
@@ -65,7 +68,7 @@ pub(crate) fn probe_blood_version_with_timeout(
     }
 
     let mut cmd = Command::new(compiler);
-    cmd.arg("--version");
+    cmd.arg("--version").env_remove(COV_OUT_ENV);
     if let Some(store) = std_store {
         cmd.env("BLOOD_STD_STORE", store);
     }
@@ -111,7 +114,9 @@ pub fn load_manifest(path: &Path) -> Result<ToolchainManifest> {
     }
 
     if path.is_file() {
-        return read_manifest_file(path);
+        let mut manifest = read_manifest_file(path)?;
+        populate_cov_compiler_bin(&mut manifest, path.parent());
+        return Ok(manifest);
     }
 
     if !path.is_dir() {
@@ -123,7 +128,9 @@ pub fn load_manifest(path: &Path) -> Result<ToolchainManifest> {
 
     let manifest_file = path.join(MANIFEST_FILE_NAME);
     if manifest_file.is_file() {
-        return read_manifest_file(&manifest_file);
+        let mut manifest = read_manifest_file(&manifest_file)?;
+        populate_cov_compiler_bin(&mut manifest, Some(path));
+        return Ok(manifest);
     }
 
     // Legacy directory layout: <dir>/blood (or <dir>/bin/blood) + <dir>/std-store.
@@ -161,17 +168,20 @@ pub fn load_manifest(path: &Path) -> Result<ToolchainManifest> {
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_secs());
 
-        return Ok(ToolchainManifest {
+        let mut manifest = ToolchainManifest {
             git_sha: String::from("unknown"),
             git_short: String::from("legacy"),
             blood_version,
             built_unix_sec,
             compiler_bin,
+            cov_compiler_bin: None,
             std_store: Some(std_store),
             blood_cc: None,
             db_dir: path.join("db"),
             profile: String::from("legacy"),
-        });
+        };
+        populate_cov_compiler_bin(&mut manifest, Some(path));
+        return Ok(manifest);
     }
 
     bail!(
@@ -179,6 +189,45 @@ pub fn load_manifest(path: &Path) -> Result<ToolchainManifest> {
         path.display(),
         MANIFEST_FILE_NAME
     );
+}
+
+fn populate_cov_compiler_bin(manifest: &mut ToolchainManifest, hint_dir: Option<&Path>) {
+    if manifest.cov_compiler_bin.is_some() {
+        return;
+    }
+
+    if let Some(dir) = hint_dir {
+        if let Some(found) = discover_sibling_cov_compiler(dir) {
+            manifest.cov_compiler_bin = Some(found);
+            return;
+        }
+    }
+
+    if let Some(bin_dir) = manifest.compiler_bin.parent() {
+        if hint_dir != Some(bin_dir) {
+            if let Some(found) = discover_sibling_cov_compiler(bin_dir) {
+                manifest.cov_compiler_bin = Some(found);
+            }
+        }
+    }
+}
+
+fn discover_sibling_cov_compiler(dir: &Path) -> Option<PathBuf> {
+    if let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) {
+        let mut cov_dir_name = name.to_os_string();
+        cov_dir_name.push("-cov");
+        let sibling_bin = parent.join(cov_dir_name).join("blood");
+        if is_executable_file(&sibling_bin) {
+            return Some(sibling_bin);
+        }
+    }
+
+    let local_bin = dir.join("blood-cov");
+    if is_executable_file(&local_bin) {
+        return Some(local_bin);
+    }
+
+    None
 }
 
 /// Lists all valid cached [`ToolchainManifest`] entries stored under `cache_root`.

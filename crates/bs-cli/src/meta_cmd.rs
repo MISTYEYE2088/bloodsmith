@@ -2,23 +2,35 @@
 //! with automatic `reduce_metamorphic` / `reduce_metamorphic_with_artifact` minimization.
 
 use crate::cli::MetaSource;
-use crate::hunt_cmd::{extract_first_diag, WaveMetrics};
+use crate::corpus_cmd::analyze_corpus_runs;
+use crate::hunt_cmd::{
+    evaluate_program_with_coverage, extract_first_diag, load_or_init_cov, observe_cov_snapshots,
+    save_cov_files, WaveMetrics,
+};
 use crate::io::RunStore;
 use anyhow::{bail, Context, Result};
 use bs_ast::Program;
+use bs_corpus::{
+    ensure_standalone_test_harness, load_corpus, mutate_blood_ast, reduce_blood_cst, CorpusSeed,
+    DonorPool,
+};
+use bs_cov::{CoverageSnapshot, GlobalCoverage};
 use bs_exec::{
     analyze_slot, summarize_slot_outcomes, FindingKind, OracleMode, Outcome, Runner, RunnerConfig,
 };
 use bs_gen::metamorphic::{
-    apply_ast_transform, build_two_package_split, load_corpus_seeds, mutate_corpus_source,
-    CorpusSeed, MetaTransform, TwoPackageSplit, ALL_SINGLE_PKG_TRANSFORMS,
+    apply_ast_transform, build_two_package_split, MetaTransform, TwoPackageSplit,
+    ALL_SINGLE_PKG_TRANSFORMS,
 };
 use bs_gen::synth::synthesize_program;
 use bs_reduce::{reduce_metamorphic, reduce_metamorphic_with_artifact};
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
+
+const CORPUS_MAX_FILE_BYTES: usize = 32_768;
+const CORPUS_MUTANTS_PER_SEED: usize = 4;
 
 #[allow(clippy::too_many_arguments)]
 pub fn run_hunt_meta(
@@ -36,6 +48,13 @@ pub fn run_hunt_meta(
     max_reduce_calls: usize,
     no_reduce: bool,
 ) -> Result<()> {
+    let corpus_dirs: Vec<PathBuf> = corpus_dirs
+        .into_iter()
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    if source == MetaSource::Corpus && corpus_dirs.is_empty() {
+        bail!("hunt-meta --source corpus requires at least one --corpus-dir");
+    }
     if count == 0 && corpus_dirs.is_empty() {
         bail!("hunt-meta requires either --count >= 1 or at least one --corpus-dir");
     }
@@ -56,6 +75,9 @@ pub fn run_hunt_meta(
     });
     let mut store = RunStore::open(&out_dir, &compiler, start_seed, resume, config_json)?;
     let runner = Runner::new(runner_cfg);
+    let mut global_cov = runner
+        .has_coverage()
+        .then(|| load_or_init_cov(&out_dir, resume));
 
     let seed0 = store.state.next_seed;
     let metrics = run_meta_wave(
@@ -71,8 +93,12 @@ pub fn run_hunt_meta(
         max_corpus,
         max_reduce_calls,
         no_reduce,
+        global_cov.as_mut(),
     )?;
 
+    if let Some(ref gcov) = global_cov {
+        save_cov_files(&out_dir, gcov)?;
+    }
     store.append_event(&serde_json::json!({
         "event": "finished",
         "campaign": "meta",
@@ -86,7 +112,8 @@ pub fn run_hunt_meta(
     Ok(())
 }
 
-/// Execute one metamorphic wave (`M1..M6` + optional `M7` 2-package split + optional real corpus).
+/// Execute one metamorphic wave (`M1..M6` + optional `M7` 2-package split + optional
+/// `tree-sitter-blood` CST real-corpus mutation).
 #[allow(clippy::too_many_arguments)]
 pub fn run_meta_wave(
     runner: &Runner,
@@ -101,6 +128,7 @@ pub fn run_meta_wave(
     max_corpus: usize,
     max_reduce_calls: usize,
     no_reduce: bool,
+    mut global_cov: Option<&mut GlobalCoverage>,
 ) -> Result<WaveMetrics> {
     let eff_workers = workers.max(1);
     let pool = rayon::ThreadPoolBuilder::new()
@@ -112,7 +140,7 @@ pub fn run_meta_wave(
     let mut total = WaveMetrics::default();
 
     // --- Pipeline A: Synthesized AST metamorphic transforms M1..M7 ---
-    if count > 0 {
+    if source.includes_synth() && count > 0 {
         let seeds: Vec<u64> = (0..count).map(|i| start_seed + (i as u64)).collect();
         for chunk in seeds.chunks(eff_workers * 2) {
             let chunk_start = Instant::now();
@@ -130,6 +158,9 @@ pub fn run_meta_wave(
                 total.crashed += res.crashed;
                 total.values += res.values;
                 total.traps += res.traps;
+                if let Some(ref mut gcov) = global_cov {
+                    let _ = observe_cov_snapshots(gcov, &res.cov_snapshots, &mut total);
+                }
 
                 store.state.total_generated += res.generated;
                 store.state.total_accepted += res.accepted;
@@ -186,83 +217,138 @@ pub fn run_meta_wave(
         }
     }
 
-    // --- Pipeline B: Real-corpus `.blood` metamorphic mutation ---
-    if !corpus_dirs.is_empty() && max_corpus > 0 {
-        let corpus = load_corpus_seeds(corpus_dirs, max_corpus);
-        if !corpus.is_empty() {
-            let corpus_start = Instant::now();
-            let results: Vec<CorpusMetaResult> = pool.install(|| {
-                corpus
-                    .par_iter()
-                    .enumerate()
-                    .map(|(idx, seed)| eval_corpus_seed(runner, idx as u64, seed, modes))
-                    .collect::<Result<Vec<_>>>()
-            })?;
+    // --- Pipeline B: Real-corpus `.blood` CST-validated mutation (`bs-corpus`) ---
+    if source.includes_corpus(!corpus_dirs.is_empty()) && !corpus_dirs.is_empty() && max_corpus > 0
+    {
+        let valid_dirs: Vec<PathBuf> = corpus_dirs
+            .iter()
+            .filter(|d| d.exists())
+            .cloned()
+            .collect();
+        if !valid_dirs.is_empty() {
+            let (corpus, donors) = load_corpus(&valid_dirs, max_corpus, CORPUS_MAX_FILE_BYTES)?;
+            if !corpus.is_empty() {
+                let corpus_start = Instant::now();
+                let results: Vec<CorpusMetaResult> = pool.install(|| {
+                    corpus
+                        .par_iter()
+                        .enumerate()
+                        .map(|(idx, seed)| {
+                            let base_seed = start_seed.wrapping_add((idx as u64) * 16 + 1);
+                            eval_corpus_seed(runner, idx as u64, base_seed, seed, &donors, modes)
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })?;
 
-            for res in results {
-                total.generated += res.generated;
-                total.accepted += res.accepted;
-                total.rejected += res.rejected;
-                total.crashed += res.crashed;
+                for res in results {
+                    total.generated += res.generated;
+                    total.accepted += res.accepted;
+                    total.rejected += res.rejected;
+                    total.crashed += res.crashed;
+                    if let Some(ref mut gcov) = global_cov {
+                        let _ = observe_cov_snapshots(gcov, &res.cov_snapshots, &mut total);
+                    }
 
-                store.state.total_generated += res.generated;
-                store.state.total_accepted += res.accepted;
-                store.state.total_rejected += res.rejected;
-                store.state.total_crashed += res.crashed;
-                {
-                    let cs = store
-                        .state
-                        .per_campaign
-                        .entry("meta-corpus".into())
-                        .or_default();
-                    cs.generated += res.generated;
-                    cs.check_accepted += res.accepted;
-                    cs.check_rejected += res.rejected;
-                    cs.check_crashed += res.crashed;
-                }
-
-                for hit in res.hits {
-                    total.findings_total += 1;
-                    let camp_label = format!("meta-corpus-{}", hit.mutation);
-                    if let Some((bug_id, fp)) =
-                        store.register_hit_fingerprint(&camp_label, &hit.kind, &hit.sig, &hit.tags)
+                    store.state.total_generated += res.generated;
+                    store.state.total_accepted += res.accepted;
+                    store.state.total_rejected += res.rejected;
+                    store.state.total_crashed += res.crashed;
                     {
-                        total.findings_unique += 1;
-                        let lines = hit.mutated_source.lines().count();
-                        let entry = store.drop_blood_finding(
-                            &bug_id,
-                            &fp,
-                            hit.idx,
+                        let cs = store
+                            .state
+                            .per_campaign
+                            .entry("meta-corpus".into())
+                            .or_default();
+                        cs.generated += res.generated;
+                        cs.check_accepted += res.accepted;
+                        cs.check_rejected += res.rejected;
+                        cs.check_crashed += res.crashed;
+                    }
+
+                    for hit in res.hits {
+                        total.findings_total += 1;
+                        let camp_label = format!("meta-corpus-{}", hit.mutation);
+                        if let Some((bug_id, fp)) = store.register_hit_fingerprint(
                             &camp_label,
-                            hit.kind.clone(),
+                            &hit.kind,
                             &hit.sig,
                             &hit.tags,
-                            &hit.outcomes,
-                            &hit.mutated_source,
-                            Some(hit.orig_source),
-                            None,
-                            lines,
-                            lines,
-                            Some(serde_json::json!({
-                                "corpus_path": hit.corpus_path,
-                                "mutation": hit.mutation,
-                            })),
-                        )?;
-                        eprintln!(
-                            "[HIT-META-CORPUS] {} ({}) kind={:?} sig={} -> {}",
-                            entry.bug_id,
-                            hit.mutation,
-                            entry.kind,
-                            entry.signature,
-                            entry.primary_file
-                        );
+                        ) {
+                            total.findings_unique += 1;
+                            let orig_lines = hit.mutated_source.lines().count();
+                            let (final_src, reduced_lines, reduce_meta) =
+                                if !no_reduce && max_reduce_calls > 0 {
+                                    let target_kind = hit.kind.clone();
+                                    let target_is_check = hit.sig.contains(":check_")
+                                        || hit.sig.contains(":orig_crash:");
+                                    match reduce_blood_cst(
+                                        &hit.mutated_source,
+                                        max_reduce_calls,
+                                        |cand| {
+                                            verify_meta_corpus_repro(
+                                                runner,
+                                                cand,
+                                                modes,
+                                                &target_kind,
+                                                target_is_check,
+                                            )
+                                        },
+                                    ) {
+                                        Ok((red_src, stats)) => (
+                                            red_src,
+                                            stats.reduced_lines,
+                                            Some(serde_json::to_value(&stats)?),
+                                        ),
+                                        Err(err) => {
+                                            eprintln!(
+                                                "[meta-corpus] CST reducer error on {bug_id}: {err}"
+                                            );
+                                            (hit.mutated_source.clone(), orig_lines, None)
+                                        }
+                                    }
+                                } else {
+                                    (hit.mutated_source.clone(), orig_lines, None)
+                                };
+
+                            let entry = store.drop_blood_finding(
+                                &bug_id,
+                                &fp,
+                                hit.idx,
+                                &camp_label,
+                                hit.kind.clone(),
+                                &hit.sig,
+                                &hit.tags,
+                                &hit.outcomes,
+                                &final_src,
+                                Some(hit.orig_source),
+                                None,
+                                orig_lines,
+                                reduced_lines,
+                                Some(serde_json::json!({
+                                    "corpus_path": hit.corpus_path,
+                                    "mutation": hit.mutation,
+                                    "ops": hit.ops,
+                                    "reduce_stats": reduce_meta,
+                                })),
+                            )?;
+                            eprintln!(
+                                "[HIT-META-CORPUS] {} ({}) kind={:?} sig={} lines={}->{} -> {}",
+                                entry.bug_id,
+                                hit.mutation,
+                                entry.kind,
+                                entry.signature,
+                                entry.original_lines,
+                                entry.reduced_lines,
+                                entry.primary_file
+                            );
+                        }
                     }
                 }
-            }
 
-            let corpus_ms = corpus_start.elapsed().as_millis();
-            store.state.elapsed_ms_total += corpus_ms;
-            store.save_checkpoint(0)?;
+                let corpus_ms = corpus_start.elapsed().as_millis();
+                store.state.elapsed_ms_total += corpus_ms;
+                store.save_checkpoint(0)?;
+            }
         }
     }
 
@@ -295,6 +381,7 @@ struct MetaSeedResult {
     values: u64,
     traps: u64,
     hits: Vec<AstMetaHit>,
+    cov_snapshots: Vec<CoverageSnapshot>,
 }
 
 fn eval_meta_seed(
@@ -315,9 +402,11 @@ fn eval_meta_seed(
         values: 0,
         traps: 0,
         hits: Vec::new(),
+        cov_snapshots: Vec::new(),
     };
 
-    let (orig_ck, orig_runs) = runner.evaluate_program(&orig, modes)?;
+    let (orig_ck, orig_runs, orig_snaps) = evaluate_program_with_coverage(runner, &orig, modes)?;
+    res.cov_snapshots.extend(orig_snaps);
     if !orig_ck.ok {
         if orig_ck.crashed {
             res.crashed += 1;
@@ -368,7 +457,9 @@ fn eval_meta_seed(
             continue;
         };
         res.generated += 1;
-        let (mut_ck, mut_runs) = runner.evaluate_program(&mutated, modes)?;
+        let (mut_ck, mut_runs, mut_snaps) =
+            evaluate_program_with_coverage(runner, &mutated, modes)?;
+        res.cov_snapshots.extend(mut_snaps);
         if !mut_ck.ok {
             let diag = extract_first_diag(&mut_ck.diagnostics);
             if mut_ck.crashed {
@@ -920,13 +1011,14 @@ fn format_two_pkg_source(split: &TwoPackageSplit) -> String {
 }
 
 // =========================================================================
-// Pipeline B: Real-Corpus `.blood` Source Metamorphic Evaluation
+// Pipeline B: Real-Corpus `.blood` CST-Validated Mutation (`bs-corpus`)
 // =========================================================================
 
 struct CorpusHit {
     idx: u64,
     corpus_path: PathBuf,
     mutation: String,
+    ops: Vec<String>,
     orig_source: String,
     mutated_source: String,
     kind: FindingKind,
@@ -941,12 +1033,15 @@ struct CorpusMetaResult {
     rejected: u64,
     crashed: u64,
     hits: Vec<CorpusHit>,
+    cov_snapshots: Vec<CoverageSnapshot>,
 }
 
 fn eval_corpus_seed(
     runner: &Runner,
     idx: u64,
+    base_seed: u64,
     seed: &CorpusSeed,
+    donors: &DonorPool,
     modes: &[OracleMode],
 ) -> Result<CorpusMetaResult> {
     let mut res = CorpusMetaResult {
@@ -955,13 +1050,23 @@ fn eval_corpus_seed(
         rejected: 0,
         crashed: 0,
         hits: Vec::new(),
+        cov_snapshots: Vec::new(),
     };
 
+    let orig_harnessed = ensure_standalone_test_harness(&seed.source);
     let tmp = runner.make_temp_dir()?;
     let orig_pkg = tmp.path().join("orig_pkg");
     let orig_db = tmp.path().join("orig_db");
-    Runner::write_package(&orig_pkg, "bscorp", &seed.source)?;
-    let orig_ck = runner.run_check(&orig_pkg, &orig_db, false, runner.config().timeout_sec + 15)?;
+    Runner::write_package(&orig_pkg, "bsfuzz", &orig_harnessed)?;
+    let (orig_ck, orig_snap) = runner.run_check_with_coverage(
+        &orig_pkg,
+        &orig_db,
+        false,
+        runner.config().timeout_sec + 15,
+    )?;
+    if let Some(s) = orig_snap {
+        res.cov_snapshots.push(s);
+    }
     if !orig_ck.ok {
         if orig_ck.crashed {
             res.crashed += 1;
@@ -972,11 +1077,12 @@ fn eval_corpus_seed(
                 idx,
                 corpus_path: seed.path.clone(),
                 mutation: "orig".into(),
+                ops: Vec::new(),
                 orig_source: seed.source.clone(),
-                mutated_source: seed.source.clone(),
+                mutated_source: orig_harnessed,
                 kind: FindingKind::CompilerCrash,
                 sig: format!("meta-corpus:orig_crash:{diag}"),
-                tags: vec!["meta-corpus".into(), seed.label.clone()],
+                tags: vec!["meta-corpus".into(), seed.name.clone()],
                 outcomes,
             });
         } else {
@@ -986,14 +1092,41 @@ fn eval_corpus_seed(
     }
     res.accepted += 1;
 
-    let ir_modes: Vec<OracleMode> = modes.iter().copied().filter(|m| m.is_ir_only()).collect();
-    for (mut_name, mut_src) in mutate_corpus_source(&seed.source) {
+    let mut seen_variants = HashSet::new();
+    seen_variants.insert(seed.source.clone());
+
+    for variant_i in 0..CORPUS_MUTANTS_PER_SEED {
+        let mut_seed = base_seed.wrapping_add(variant_i as u64);
+        let havoc_steps = 1 + (variant_i % 3);
+        let Ok(mutated) = mutate_blood_ast(&seed.source, donors, mut_seed, havoc_steps) else {
+            continue;
+        };
+        if !mutated.valid_cst || !seen_variants.insert(mutated.source.clone()) {
+            continue;
+        }
+
+        let mut_name = if mutated.ops.is_empty() {
+            format!("cst_v{variant_i}")
+        } else {
+            mutated.ops.join("+")
+        };
+        let mut_harnessed = ensure_standalone_test_harness(&mutated.source);
+
         res.generated += 1;
         let mtmp = runner.make_temp_dir()?;
         let mpkg = mtmp.path().join("pkg");
         let mdb = mtmp.path().join("db");
-        Runner::write_package(&mpkg, "bscorp", &mut_src)?;
-        let mck = runner.run_check(&mpkg, &mdb, false, runner.config().timeout_sec + 15)?;
+        Runner::write_package(&mpkg, "bsfuzz", &mut_harnessed)?;
+        let (mck, mck_snap) = runner.run_check_with_coverage(
+            &mpkg,
+            &mdb,
+            false,
+            runner.config().timeout_sec + 15,
+        )?;
+        if let Some(s) = mck_snap {
+            res.cov_snapshots.push(s);
+        }
+
         if !mck.ok {
             let diag = extract_first_diag(&mck.diagnostics);
             if mck.crashed {
@@ -1005,49 +1138,62 @@ fn eval_corpus_seed(
                     idx,
                     corpus_path: seed.path.clone(),
                     mutation: mut_name.clone(),
+                    ops: mutated.ops,
                     orig_source: seed.source.clone(),
-                    mutated_source: mut_src,
+                    mutated_source: mut_harnessed,
                     kind: FindingKind::CompilerCrash,
                     sig: format!("meta-corpus:{mut_name}:check_crash:{diag}"),
-                    tags: vec!["meta-corpus".into(), mut_name, seed.label.clone()],
+                    tags: vec!["meta-corpus".into(), mut_name, seed.name.clone()],
                     outcomes,
                 });
-            } else if !mck.timed_out {
-                res.rejected += 1;
+            } else if mck.timed_out {
+                res.crashed += 1;
                 let mut outcomes = HashMap::new();
                 outcomes.insert("orig:check".into(), "ok".into());
-                outcomes.insert("mut:check".into(), format!("rejected({diag})"));
+                outcomes.insert("mut:check".into(), "timeout".into());
                 res.hits.push(CorpusHit {
                     idx,
                     corpus_path: seed.path.clone(),
                     mutation: mut_name.clone(),
+                    ops: mutated.ops,
                     orig_source: seed.source.clone(),
-                    mutated_source: mut_src,
-                    kind: FindingKind::MetamorphicCheckFlip,
-                    sig: format!("meta-corpus:{mut_name}:check_flip:{diag}"),
-                    tags: vec!["meta-corpus".into(), mut_name, seed.label.clone()],
+                    mutated_source: mut_harnessed,
+                    kind: FindingKind::Timeout,
+                    sig: format!("meta-corpus:{mut_name}:check_timeout"),
+                    tags: vec!["meta-corpus".into(), mut_name, seed.name.clone()],
                     outcomes,
                 });
+            } else {
+                res.rejected += 1;
             }
             continue;
         }
         res.accepted += 1;
 
-        if !ir_modes.is_empty() {
-            let mut runs = Vec::with_capacity(ir_modes.len());
-            for &m in &ir_modes {
-                runs.push(runner.run_mode(&mpkg, &mdb, m, 1)?);
+        if !modes.is_empty() {
+            let mut runs = Vec::with_capacity(modes.len());
+            for (mi, &m) in modes.iter().enumerate() {
+                if mi == 0 {
+                    let (run, snap) = runner.run_mode_with_coverage(&mpkg, &mdb, m, 1)?;
+                    if let Some(s) = snap {
+                        res.cov_snapshots.push(s);
+                    }
+                    runs.push(run);
+                } else {
+                    runs.push(runner.run_mode(&mpkg, &mdb, m, 1)?);
+                }
             }
-            if let Some((kind, sig)) = analyze_slot(&runs, 0) {
+            if let Some((kind, sig)) = analyze_corpus_runs(&runs) {
                 res.hits.push(CorpusHit {
                     idx,
                     corpus_path: seed.path.clone(),
                     mutation: mut_name.clone(),
+                    ops: mutated.ops,
                     orig_source: seed.source.clone(),
-                    mutated_source: mut_src,
+                    mutated_source: mut_harnessed,
                     kind,
                     sig: format!("meta-corpus:{mut_name}:{sig}"),
-                    tags: vec!["meta-corpus".into(), mut_name, seed.label.clone()],
+                    tags: vec!["meta-corpus".into(), mut_name, seed.name.clone()],
                     outcomes: summarize_slot_outcomes(&runs, 0),
                 });
             }
@@ -1055,4 +1201,34 @@ fn eval_corpus_seed(
     }
 
     Ok(res)
+}
+
+fn verify_meta_corpus_repro(
+    runner: &Runner,
+    candidate: &str,
+    modes: &[OracleMode],
+    target_kind: &FindingKind,
+    target_is_check: bool,
+) -> Result<bool> {
+    let harnessed = ensure_standalone_test_harness(candidate);
+    let tmp = runner.make_temp_dir()?;
+    let pkg = tmp.path().join("pkg");
+    let db = tmp.path().join("db");
+    Runner::write_package(&pkg, "bsfuzz", &harnessed)?;
+    let ck = runner.run_check(&pkg, &db, false, runner.config().timeout_sec + 15)?;
+    if !ck.ok {
+        return Ok(match target_kind {
+            FindingKind::CompilerCrash => ck.crashed,
+            FindingKind::Timeout => ck.timed_out,
+            _ => false,
+        });
+    }
+    if target_is_check {
+        return Ok(false);
+    }
+    let mut runs = Vec::with_capacity(modes.len());
+    for &m in modes {
+        runs.push(runner.run_mode(&pkg, &db, m, 1)?);
+    }
+    Ok(analyze_corpus_runs(&runs).is_some_and(|(k, _)| &k == target_kind))
 }
