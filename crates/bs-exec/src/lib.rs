@@ -611,6 +611,97 @@ impl Runner {
         }
         Ok((check, runs))
     }
+
+    /// Evaluate a typed `bs_ast::Program` across all requested oracle modes.
+    pub fn evaluate_program(
+        &self,
+        program: &bs_ast::Program,
+        modes: &[OracleMode],
+    ) -> Result<(CheckResult, Vec<ModeRun>)> {
+        let src = program.render_standalone();
+        self.evaluate_single(&src, modes)
+    }
+
+    /// Execute an EMI-instrumented probe program in Blood's VM and parse the 64-bit branch-hit bitmask.
+    pub fn run_emi_probe(&self, probe: &bs_ast::Program) -> Result<Option<u64>> {
+        let src = probe.render_standalone();
+        let (ck, runs) = self.evaluate_single(&src, &[OracleMode::Vm])?;
+        if !ck.ok || runs.is_empty() {
+            return Ok(None);
+        }
+        match &runs[0].outcomes[0] {
+            Outcome::Value { value } => Ok(value.parse::<u64>().ok()),
+            _ => Ok(None),
+        }
+    }
+
+    /// Execute `blood run --dev <entry>` (used by incremental fuzzing alongside `blood test`!).
+    pub fn run_dev_binary(
+        &self,
+        workdir: &Path,
+        db: &Path,
+        entry: &str,
+        x64: bool,
+        fresh: bool,
+    ) -> Result<Outcome> {
+        let mut extra_env: Vec<(&str, &str)> = Vec::new();
+        if x64 {
+            extra_env.push(("BLOOD_DEV_BACKEND", "x64"));
+            extra_env.push(("BLOOD_DEV_STRICT", "1"));
+            extra_env.push(("BLOOD_DEV_FRESH", if fresh { "1" } else { "0" }));
+        } else {
+            extra_env.push(("BLOOD_DEV_BACKEND", "llvm"));
+        }
+        let mut cmd = Command::new(&self.cfg.compiler);
+        cmd.current_dir(workdir);
+        for key in [
+            "BLOOD_DEV_BACKEND",
+            "BLOOD_DEV_STRICT",
+            "BLOOD_DEV_FRESH",
+            "BLOOD_DB",
+            "BLOOD_NO_VERDICT_CACHE",
+        ] {
+            cmd.env_remove(key);
+        }
+        cmd.env("LC_ALL", "C.UTF-8");
+        cmd.env("BLOOD_BACKTRACE", "1");
+        cmd.env("BLOOD_JOBS", self.cfg.jobs.max(1).to_string());
+        if let Some(std_store) = &self.cfg.std_store {
+            cmd.env("BLOOD_STD_STORE", std_store);
+        }
+        if let Some(cc) = &self.cfg.blood_cc {
+            cmd.env("BLOOD_CC", cc);
+        }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.arg("--db").arg(db).args(["run", "--dev", entry]);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let out = run_with_timeout(cmd, Duration::from_secs(self.cfg.timeout_sec + 25))?;
+        if out.timed_out {
+            return Ok(Outcome::Timeout);
+        }
+        let combined = format!("{}\n{}", out.stderr, out.stdout);
+        if looks_like_memory_safety_crash(&out.stderr, &out.stdout) {
+            return Ok(Outcome::SafetyViolation {
+                signal: extract_signal_tag(&combined),
+                detail: combined,
+            });
+        }
+        match out.exit_code {
+            Some(code) if (0..128).contains(&code) => Ok(Outcome::Value {
+                value: format!("exit:{code}"),
+            }),
+            Some(code) => Ok(Outcome::SafetyViolation {
+                signal: format!("signal_{}", code - 128),
+                detail: combined,
+            }),
+            None => Ok(Outcome::SafetyViolation {
+                signal: "terminated_by_signal".to_string(),
+                detail: combined,
+            }),
+        }
+    }
 }
 
 /// Inspect outcomes across modes for slot `slot` and classify if there is a bug finding.
@@ -695,10 +786,12 @@ pub fn extract_rejected_slots(diagnostics: &[String], slot_count: usize) -> Vec<
             let pat_case = format!("case_{idx}");
             let pat_helper = format!("c{idx}_");
             let pat_type = format!("C{idx}_");
+            let pat_const = format!("K{idx}_");
             let pat_test = format!("t_{idx}");
             if contains_ident(d, &pat_case)
                 || d.contains(&pat_helper)
                 || d.contains(&pat_type)
+                || d.contains(&pat_const)
                 || contains_ident(d, &pat_test)
             {
                 *flag = true;

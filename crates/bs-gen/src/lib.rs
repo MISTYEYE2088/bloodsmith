@@ -2,8 +2,12 @@
 
 pub mod abi_diff;
 pub mod csmith;
+pub mod csmith_ast;
+pub mod ctx;
 pub mod deep_simd_closure;
 pub mod derive_roundtrip;
+pub mod emi;
+pub mod inc_ast;
 pub mod incremental;
 pub mod own_graph;
 pub mod prover;
@@ -56,7 +60,7 @@ pub fn generate_case(campaign: Campaign, seed: u64) -> CaseUnit {
         Campaign::Prover => prover::generate_prover_case(seed),
         Campaign::AbiDiff => abi_diff::generate_abi_diff_case(seed),
         Campaign::SimdClosure => deep_simd_closure::generate_simd_closure_case(seed),
-        Campaign::Csmith => csmith::generate_csmith_case(seed),
+        Campaign::Csmith => csmith_ast::generate_csmith_ast_case(seed),
         Campaign::OwnGraph => own_graph::generate_own_graph_case(seed),
         Campaign::DeriveRoundtrip => derive_roundtrip::generate_derive_roundtrip_case(seed),
         Campaign::Mixed => match seed % 7 {
@@ -64,7 +68,7 @@ pub fn generate_case(campaign: Campaign, seed: u64) -> CaseUnit {
             1 => prover::generate_prover_case(seed),
             2 => abi_diff::generate_abi_diff_case(seed),
             3 => deep_simd_closure::generate_simd_closure_case(seed),
-            4 => csmith::generate_csmith_case(seed),
+            4 => csmith_ast::generate_csmith_ast_case(seed),
             5 => own_graph::generate_own_graph_case(seed),
             _ => derive_roundtrip::generate_derive_roundtrip_case(seed),
         },

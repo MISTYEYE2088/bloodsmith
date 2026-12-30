@@ -60,13 +60,12 @@ pub fn generate_own_graph_case(seed: u64) -> CaseUnit {
                              top.mid.leaf = {{FP}}_mk_leaf({tag}u64)\n\
                          }}"
                     ),
-                    3 => format!(
-                        "std.mem.swap(mut top.mid.leaf.a, mut top.mid.tag)\n\
+                    3 => "std.mem.swap(mut top.mid.leaf.a, mut top.mid.tag)\n\
                          top.mid.tag.push(\"-swapped-depth4-0123456789abcdef\")"
-                    ),
+                        .to_string(),
                     4 => format!(
                         "let _old{k} = std.mem.replace(mut top.mid.box_leaf, Box.new({{FP}}_mk_leaf({tag}u64)))\n\
-                         acc = bs_mix(acc, {{FP}}_eat_leaf(Box.into_inner(move _old{k})))"
+                         acc = bs_mix(acc, {{FP}}_eat_leaf(_old{k}.take()))"
                     ),
                     5 => format!(
                         "let _bv{k}: view {{TP}}_Leaf = top.mid.box_leaf.view()\n\
@@ -206,6 +205,7 @@ pub fn generate_own_graph_case(seed: u64) -> CaseUnit {
         seed,
         campaign: "own-graph".to_string(),
         tags,
+        program: None,
         decls,
         case_sig: "pub fn case_{SLOT}() -> u64".to_string(),
         stmts,

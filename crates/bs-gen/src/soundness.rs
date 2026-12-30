@@ -90,6 +90,7 @@ pub fn generate_soundness_case(seed: u64) -> CaseUnit {
         seed,
         campaign: "soundness".to_string(),
         tags,
+        program: None,
         decls,
         case_sig: "pub fn case_{SLOT}() -> u64".to_string(),
         stmts,
@@ -225,6 +226,7 @@ fn generate_compositional_own_case(rng: &mut ChaCha8Rng, seed: u64) -> CaseUnit 
         seed,
         campaign: "soundness".to_string(),
         tags,
+        program: None,
         decls,
         case_sig: "pub fn case_{SLOT}() -> u64".to_string(),
         stmts,
@@ -382,7 +384,7 @@ fn format_binder_arg(binder: &str, name: &str, tag: u64) -> String {
         "mut " => format!("mut {name}"),
         "move " => {
             // Sometimes move a fresh heap str so the variable stays alive; sometimes move the real local!
-            if tag % 2 == 0 {
+            if tag.is_multiple_of(2) {
                 format!("bs_heap_str({tag}u64)")
             } else {
                 format!("move {name}")

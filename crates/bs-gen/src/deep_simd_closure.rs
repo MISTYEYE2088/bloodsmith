@@ -61,8 +61,7 @@ pub fn generate_simd_closure_case(seed: u64) -> CaseUnit {
          struct {TP}_SimdPack { v4: simd<i32, 4>, h4: simd<f16, 4>, k: u8 }"
             .to_string(),
     );
-    decls.push("struct {TP}_Err1 { code: u64 }".to_string());
-    decls.push("struct {TP}_Err2 { code: i32 }".to_string());
+    decls.push("enum {TP}_Err { A { code: u64 }, B { code: i32 } }".to_string());
 
     // Canonicalize NaN bit patterns only when needed? NO — test BOTH exact bits and NaN-canonical!
     // Wait: x86 vs VM may quiet sNaN differently on arithmetic, so test exact `is_nan` + finite bits,
@@ -151,7 +150,8 @@ pub fn generate_simd_closure_case(seed: u64) -> CaseUnit {
                  acc = bs_mix(acc, std.simd.i8x32.reduce_add(p32).to_u64() ^ std.simd.i8x32.reduce_min(a32).to_u64() ^ std.simd.i8x32.reduce_max(b32).to_u64())\n\
                  let u16v = std.simd.u8x16.splat({b2}u8)\n\
                  let buf: Vec<u8> = Vec.filled<u8>(32u64, 0u8)\n\
-                 std.simd.u8x16.store(u16v, mut buf.items.slice_mut(0u64, 32u64), 3u64)\n\
+                 let sl_mut: [u8] = buf.items.slice_mut(0u64, 32u64)\n\
+                 std.simd.u8x16.store(u16v, mut sl_mut, 3u64)\n\
                  let reloaded = std.simd.u8x16.load(buf.view_of(), 3u64)\n\
                  acc = bs_mix(acc, std.simd.u8x16.lane(reloaded, 7u64).to_u64())"
             ));
@@ -227,32 +227,40 @@ pub fn generate_simd_closure_case(seed: u64) -> CaseUnit {
                      bs_mix(out, v)\n\
                  }\n\
                  fn {FP}_wrap_plain(x: u64, f: (u64) -> u64 fails E) -> u64 fails E {\n\
-                     let a = {FP}_wrap_inline(x, { y => f(y + 1u64)? })?\n\
+                     let a = f(x + 1u64)?\n\
                      bs_mix(a, x)\n\
                  }\n\
                  fn {FP}_opt_nested(n: u64, stop: bool) -> Option<u64> {\n\
                      if n == 0u64 { return if stop { .None } else { .Some(99u64) } }\n\
-                     let sub = {FP}_opt_nested(n - 1u64, stop)?\n\
+                     let sub = match {FP}_opt_nested(n - 1u64, stop) {\n\
+                         .Some(v) => v\n\
+                         .None => return .None\n\
+                     }\n\
                      .Some(bs_mix(sub, n))\n\
                  }\n\
                  fn {FP}_res_in_try(n: u64, fail_it: bool) -> Result<u64, u64> {\n\
                      let inner: u64 = try {\n\
-                         let v = {FP}_wrap_plain(n) { k =>\n\
-                             if fail_it && (k & 1u64) == 1u64 { fail {TP}_Err1 { code: k } }\n\
-                             if !fail_it && (k & 2u64) == 2u64 { fail {TP}_Err2 { code: k.to_i32() } }\n\
+                         let v1 = {FP}_wrap_inline(n) { k =>\n\
+                             if fail_it && (k & 1u64) == 1u64 { fail {TP}_Err.A { code: k } }\n\
+                             if !fail_it && (k & 2u64) == 2u64 { fail {TP}_Err.B { code: k.to_i32() } }\n\
                              bs_mix(k, n)\n\
+                         }\n\
+                         let v2 = {FP}_wrap_plain(v1) { k =>\n\
+                             if fail_it && (k & 4u64) == 4u64 { fail {TP}_Err.A { code: k } }\n\
+                             bs_mix(k, v1)\n\
                          }?\n\
-                         v\n\
+                         bs_mix(v1, v2)\n\
                      } catch {\n\
-                         {TP}_Err1 { code } => code ^ 0xAAAAu64\n\
-                         {TP}_Err2 { code } => code.to_u64() ^ 0xBBBBu64\n\
+                         {TP}_Err.A { code } => code ^ 0xAAAAu64\n\
+                         {TP}_Err.B { code } => code.to_u64() ^ 0xBBBBu64\n\
                      }\n\
                      if (inner & 3u64) == 0u64 { .Err(inner) } else { .Ok(inner) }\n\
                  }\n\
+                 fn {FP}_apply_once(x: u64, f: (u64) -> u64) -> u64 { f(x) }\n\
                  fn {FP}_rec_closure(fuel: u64, x: u64) -> u64 {\n\
                      if fuel == 0u64 { return x }\n\
-                     let f: (u64) -> u64 = { y => {FP}_rec_closure(fuel - 1u64, bs_mix(y, fuel)) }\n\
-                     f(x ^ 0x33u64)\n\
+                     let stepped = {FP}_apply_once(x ^ 0x33u64) { y => bs_mix(y, fuel) }\n\
+                     {FP}_rec_closure(fuel - 1u64, stepped)\n\
                  }"
                 .to_string(),
             );
@@ -273,6 +281,7 @@ pub fn generate_simd_closure_case(seed: u64) -> CaseUnit {
         seed,
         campaign: "simd-closure".to_string(),
         tags,
+        program: None,
         decls,
         case_sig: "pub fn case_{SLOT}() -> u64".to_string(),
         stmts,

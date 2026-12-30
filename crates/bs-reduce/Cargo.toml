@@ -8,3 +8,5 @@ license.workspace = true
 anyhow.workspace = true
 bs-ast = { path = "../bs-ast" }
 bs-exec = { path = "../bs-exec" }
+serde.workspace = true
+tempfile.workspace = true

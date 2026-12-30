@@ -127,6 +127,7 @@ impl IntTy {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 struct HelperFn {
     name: String,
@@ -164,7 +165,7 @@ impl GenCtx {
 pub fn generate_csmith_case(seed: u64) -> CaseUnit {
     let mut rng = ChaCha8Rng::seed_from_u64(seed ^ 0xE0u64.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     // 20% of seeds allow controlled checked arithmetic traps to catch prover/backend trap divergences!
-    let allow_traps = (seed % 5) == 0;
+    let allow_traps = seed.is_multiple_of(5);
     let mut tags = vec!["csmith".to_string()];
     if allow_traps {
         tags.push("checked_traps".to_string());
@@ -442,6 +443,7 @@ pub fn generate_csmith_case(seed: u64) -> CaseUnit {
         seed,
         campaign: "csmith".to_string(),
         tags,
+        program: None,
         decls,
         case_sig: "pub fn case_{SLOT}() -> u64".to_string(),
         stmts,
@@ -520,7 +522,7 @@ fn gen_expr(ctx: &mut GenCtx, target: IntTy, depth: usize) -> String {
 
     let op = ctx.rng.gen_range(0..16);
     match op {
-        0 | 1 | 2 => {
+        0..=2 => {
             let lhs = gen_expr(ctx, target, depth - 1);
             let rhs = gen_expr(ctx, target, depth - 1);
             // If `allow_traps` is set, occasionally emit real CHECKED `+ - *` so prover/backend trap handling is stressed!

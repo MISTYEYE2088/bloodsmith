@@ -201,6 +201,7 @@ pub fn generate_derive_roundtrip_case(seed: u64) -> CaseUnit {
         seed,
         campaign: "derive-roundtrip".to_string(),
         tags,
+        program: None,
         decls,
         case_sig: "pub fn case_{SLOT}() -> u64".to_string(),
         stmts,

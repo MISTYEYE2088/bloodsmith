@@ -198,6 +198,7 @@ pub fn generate_prover_case(seed: u64) -> CaseUnit {
         seed,
         campaign: "prover".to_string(),
         tags,
+        program: None,
         decls,
         case_sig: "pub fn case_{SLOT}() -> u64".to_string(),
         stmts,

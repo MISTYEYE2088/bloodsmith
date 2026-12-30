@@ -1,13 +1,38 @@
-//! Typed/structured Blood program units and batch assembly for BloodSmith.
+//! Strongly-typed Blood AST, SafeMath runtime prelude, Pretty-Printer, Metrics, and Batch Assembly.
+
+pub mod ast;
+pub mod printer;
+pub mod safe_math;
+pub mod stats;
+pub mod types;
+
+pub use ast::{
+    AssignOp, BinOp, Block, CallArg, ConstDecl, Expr, FnAttrs, FnDecl, Literal, MatchArm,
+    MultiFileScenario, MultiFileStep, Param, ParamMode, Pattern, Place, Program, SafeOp, Stmt,
+    UnOp,
+};
+pub use safe_math::render_safe_math_prelude;
+pub use stats::AstStats;
+pub use types::{
+    EnumDef, EnumId, FieldDef, LayerDef, LayerOp, PrimTy, ServiceDef, ServiceOp, StructDef,
+    StructId, Ty, TypeTable, VariantDef, ALL_INT_TYS, FLOAT_TYS, SIGNED_INT_TYS, UNSIGNED_INT_TYS,
+};
 
 use serde::{Deserialize, Serialize};
 
 /// A single self-contained test case that can be rendered standalone or packed into a batch.
+///
+/// Modern Csmith-grade campaigns populate `program: Some(Program)` so the full typed AST is
+/// preserved for pretty-printing, EMI mutation, AST-aware reduction (`bs-reduce`), and metrics.
+/// Legacy template campaigns continue to work via `(decls, case_sig, stmts, ret_expr, test_body)`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaseUnit {
     pub seed: u64,
     pub campaign: String,
     pub tags: Vec<String>,
+    /// Optional full typed Blood AST (used by Csmith, EMI, and AST-based ownership generators).
+    #[serde(default)]
+    pub program: Option<Program>,
     /// Top-level helper types/functions/services/layers/consts using `{TP}` and `{FP}` slot prefixes.
     pub decls: Vec<String>,
     /// Function header lines for `case_{SLOT}` (excluding opening `{`).
@@ -20,84 +45,27 @@ pub struct CaseUnit {
     pub test_body: String,
 }
 
-/// Shared pure Blood runtime helpers emitted once at the top of a generated file.
-pub const SHARED_PRELUDE: &str = r#"namespace bsfuzz
-
-fn bs_mix(h: u64, v: u64) -> u64 {
-    (h ^ v).wrapping_mul(11400714819323198485u64).wrapping_add(14029467366897019727u64)
-}
-
-/// Allocate a heap-backed string strictly longer than Blood's 23-byte inline SSO limit.
-fn bs_heap_str(tag: u64) -> str {
-    let s: str = "bs-heap-alloc-past-sso-23b-"
-    s.push_u64(tag)
-    s.push("-tail-0123456789abcdef")
-    s
-}
-
-/// Hash every byte of an owned/borrowed `str` to force full heap-buffer dereference.
-fn bs_hash_str(s: str) -> u64 {
-    let h: u64 = bs_mix(0x517cc1b727220a95u64, s.len())
-    let n: u64 = s.len()
-    let i: u64 = 0u64
-    while i < n {
-        h = bs_mix(h, s.byte(i).to_u64())
-        i += 1u64
-    }
-    h
-}
-
-/// Hash every byte of a `view str` without copying.
-fn bs_hash_view(s: view str) -> u64 {
-    let h: u64 = bs_mix(0x9e3779b97f4a7c15u64, s.len())
-    let n: u64 = s.len()
-    let i: u64 = 0u64
-    while i < n {
-        h = bs_mix(h, s.byte(i).to_u64())
-        i += 1u64
-    }
-    h
-}
-
-/// Hash every element of a `[u64]` slice.
-fn bs_hash_u64s(xs: [u64]) -> u64 {
-    let h: u64 = bs_mix(0x2545f4914f6cdd1du64, xs.len())
-    let i: u64 = 0u64
-    while i < xs.len() {
-        h = bs_mix(h, xs[i])
-        i += 1u64
-    }
-    h
-}
-
-/// Hash every string in a `[str]` slice.
-fn bs_hash_strs(xs: [str]) -> u64 {
-    let h: u64 = bs_mix(0xa0761d6478bd642fu64, xs.len())
-    let i: u64 = 0u64
-    while i < xs.len() {
-        h = bs_mix(h, bs_hash_str(xs[i]))
-        i += 1u64
-    }
-    h
-}
-
-/// Allocate and drop same-size heap buffers so freed memory is aggressively reused/scrubbed.
-fn bs_churn(tag: u64) -> u64 {
-    let acc: u64 = tag
-    let i: u64 = 0u64
-    while i < 16u64 {
-        let tmp: str = bs_heap_str(tag.wrapping_add(i.wrapping_mul(17u64)))
-        let v: Vec<u64> = Vec.filled<u64>(12u64, tag ^ i)
-        acc = bs_mix(acc, tmp.byte(0u64).to_u64() ^ v[0u64])
-        i += 1u64
-    }
-    acc
-}
-"#;
-
 impl CaseUnit {
+    /// Wrap a typed `Program` AST as a `CaseUnit` for unified execution, batching, and reduction.
+    pub fn from_program(program: Program) -> Self {
+        Self {
+            seed: program.seed,
+            campaign: program.campaign.clone(),
+            tags: program.tags.clone(),
+            program: Some(program),
+            decls: Vec::new(),
+            case_sig: String::new(),
+            stmts: Vec::new(),
+            ret_expr: String::new(),
+            test_body: String::new(),
+        }
+    }
+
     /// Instantiate slot placeholders (`{SLOT}`, `{TP}`, `{FP}`) for a concrete batch slot.
     pub fn render_for_slot(&self, slot: usize) -> String {
+        if let Some(ref prog) = self.program {
+            return prog.render_for_slot(slot);
+        }
         let tp = format!("C{slot}");
         let fp = format!("c{slot}");
         let slot_s = slot.to_string();
@@ -119,7 +87,6 @@ impl CaseUnit {
             if !decl.ends_with('\n') {
                 out.push('\n');
             }
-            out.push('\n');
         }
         out.push_str(&subst(&self.case_sig));
         out.push_str(" {\n");
@@ -143,20 +110,136 @@ impl CaseUnit {
         out
     }
 
+    /// Render a single `CaseUnit` as a complete standalone `.blood` file with SafeMath prelude.
     pub fn render_standalone(&self) -> String {
-        let mut out = String::from(SHARED_PRELUDE);
+        if let Some(ref prog) = self.program {
+            return prog.render_standalone();
+        }
+        let mut out = String::from("namespace bsfuzz\n\n");
+        out.push_str(&render_safe_math_prelude());
         out.push('\n');
         out.push_str(&self.render_for_slot(0));
         out
     }
+
+    /// Compute AST statistics when backed by a typed `Program`.
+    pub fn ast_stats(&self) -> Option<AstStats> {
+        self.program.as_ref().map(Program::stats)
+    }
 }
 
-/// Render a batch of cases into a single compilable Blood source file.
-pub fn render_batch(cases: &[CaseUnit]) -> String {
-    let mut out = String::from(SHARED_PRELUDE);
-    for (slot, unit) in cases.iter().enumerate() {
+/// Pack multiple `CaseUnit`s into a single `.blood` source file for amortized compilation.
+pub fn render_batch(units: &[CaseUnit]) -> String {
+    let mut out = String::from("namespace bsfuzz\n\n");
+    out.push_str(&render_safe_math_prelude());
+    out.push('\n');
+    for (slot, u) in units.iter().enumerate() {
+        out.push_str(&u.render_for_slot(slot));
         out.push('\n');
-        out.push_str(&unit.render_for_slot(slot));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn place_overlap_respects_disjoint_fields() {
+        let a = Place::var("g").field("name");
+        let b = Place::var("g").field("score");
+        let c = Place::var("g");
+        let d = Place::var("g").field("name").field("len");
+        let idx1 = Place::var("v").index(Expr::Lit(Literal::U64(0)));
+        let idx2 = Place::var("v").index(Expr::Lit(Literal::U64(1)));
+        assert!(!a.overlaps(&b));
+        assert!(a.overlaps(&c));
+        assert!(c.overlaps(&a));
+        assert!(a.overlaps(&d));
+        assert!(idx1.overlaps(&idx2));
+        assert!(!a.overlaps(&Place::var("h").field("name")));
+    }
+
+    #[test]
+    fn program_renders_standalone_and_slotted() {
+        let mut tt = TypeTable::default();
+        let sid = tt.add_struct(StructDef {
+            id: 0,
+            name: "Pair".into(),
+            is_pub: false,
+            repr_c: false,
+            align: None,
+            derive_copy: true,
+            derive_eq: true,
+            derive_show: false,
+            fields: vec![
+                FieldDef {
+                    name: "a".into(),
+                    ty: Ty::Prim(PrimTy::I32),
+                    is_pub: true,
+                    default_expr: None,
+                },
+                FieldDef {
+                    name: "b".into(),
+                    ty: Ty::Prim(PrimTy::U64),
+                    is_pub: true,
+                    default_expr: None,
+                },
+            ],
+        });
+        let entry = FnDecl {
+            name: "case_main".into(),
+            is_pub: false,
+            attrs: FnAttrs::default(),
+            params: vec![],
+            ret_ty: Ty::u64(),
+            needs: vec![],
+            fails: vec![],
+            requires: None,
+            ensures: None,
+            is_const_eligible: false,
+            body: Block::with_tail(
+                vec![Stmt::Let {
+                    name: "p".into(),
+                    ty: Ty::Struct(sid),
+                    init: Expr::StructLit {
+                        struct_id: sid,
+                        fields: vec![
+                            ("a".into(), Expr::Lit(Literal::I32(-7))),
+                            ("b".into(), Expr::Lit(Literal::U64(42))),
+                        ],
+                        rest: None,
+                    },
+                }],
+                Expr::HashMix(
+                    Box::new(Expr::Cast {
+                        expr: Box::new(Expr::Place(Place::var("p").field("a"))),
+                        target: PrimTy::U64,
+                    }),
+                    Box::new(Expr::Place(Place::var("p").field("b"))),
+                ),
+            ),
+        };
+        let prog = Program {
+            seed: 7,
+            campaign: "csmith".into(),
+            tags: vec!["ast".into()],
+            namespace: "bsfuzz".into(),
+            types: tt,
+            consts: vec![],
+            functions: vec![entry],
+            entry_fn: "case_main".into(),
+            const_checks: vec![],
+            extra_decls: vec![],
+        };
+        let standalone = prog.render_standalone();
+        assert!(standalone.contains("struct Pair {"));
+        assert!(standalone.contains("bs_safe_add_i32"));
+        assert!(standalone.contains("test \"t_0\""));
+
+        let slotted = prog.render_for_slot(3);
+        assert!(slotted.contains("struct C3_Pair {"));
+        assert!(slotted.contains("fn case_3() -> u64"));
+        assert!(slotted.contains("test \"t_3\""));
+    }
 }

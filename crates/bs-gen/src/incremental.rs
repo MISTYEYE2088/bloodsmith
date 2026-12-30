@@ -84,11 +84,11 @@ impl WsState {
              }}\n\n\
              pub const BASE_K: u64 = {}u64\n\n\
              pub trait Score {{\n\
-                 fn base(self) -> u64\n\
-                 fn score(self) -> u64 {{ self.base().wrapping_add({}u64) }}\n\
+                 fn base(s: Self) -> u64\n\
+                 fn score(s: Self) -> u64 {{ s.base().wrapping_add({}u64) }}\n\
              }}\n\n\
              impl Score for Cfg {{\n\
-                 fn base(self) -> u64 {{ self.weight ^ self.tag.to_u64() ^ self.name.len() }}\n\
+                 fn base(s: Self) -> u64 {{ s.weight ^ s.tag.to_u64() ^ s.name.len() }}\n\
              }}\n\n\
              pub service Meter default Meter.Live {{\n\
                  fn offset() -> u64\n\
