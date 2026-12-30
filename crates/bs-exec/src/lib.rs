@@ -26,8 +26,14 @@ pub enum OracleMode {
     Ubsan,
     /// Emit host LLVM IR (`blood build --emit ir`) and verify every `.ll` shard with `opt -passes=verify`.
     LlvmIrVerify,
+    /// Emit release-mode LLVM IR (`blood build --release --emit ir`) and verify every `.ll` shard.
+    LlvmIrRel,
     /// Cross-target 32-bit WASM IR lowering (`--target wasm32-unknown-unknown --emit ir`) + `opt -passes=verify`.
     Wasm32,
+    /// Release ThinLTO build (`blood build --release --lto=thin --opt=3`) crash / linker verifier.
+    LlvmLtoThin,
+    /// `blood --json lint` frontend/lint-pass ICE & crash detector.
+    BloodLint,
 }
 
 impl OracleMode {
@@ -45,7 +51,10 @@ impl OracleMode {
             Self::ScrubRel => "scrub-rel",
             Self::Ubsan => "ubsan",
             Self::LlvmIrVerify => "llvm-ir",
+            Self::LlvmIrRel => "llvm-ir-rel",
             Self::Wasm32 => "wasm32",
+            Self::LlvmLtoThin => "lto-thin",
+            Self::BloodLint => "lint",
         }
     }
 
@@ -56,7 +65,10 @@ impl OracleMode {
             Self::LlvmRel | Self::AsanRel | Self::ScrubRel => "release",
             Self::Guard | Self::GuardUnderflow => "guarded",
             Self::LlvmIrVerify => "llvm-ir",
+            Self::LlvmIrRel => "llvm-ir-rel",
             Self::Wasm32 => "wasm32",
+            Self::LlvmLtoThin => "lto-thin",
+            Self::BloodLint => "lint",
         }
     }
 
@@ -65,7 +77,14 @@ impl OracleMode {
     }
 
     pub fn is_ir_only(self) -> bool {
-        matches!(self, Self::LlvmIrVerify | Self::Wasm32)
+        matches!(
+            self,
+            Self::LlvmIrVerify
+                | Self::LlvmIrRel
+                | Self::Wasm32
+                | Self::LlvmLtoThin
+                | Self::BloodLint
+        )
     }
 
     pub fn parse(s: &str) -> Result<Self> {
@@ -82,7 +101,10 @@ impl OracleMode {
             "scrub-rel" => Ok(Self::ScrubRel),
             "ubsan" => Ok(Self::Ubsan),
             "llvm-ir" | "ir" => Ok(Self::LlvmIrVerify),
+            "llvm-ir-rel" | "ir-rel" => Ok(Self::LlvmIrRel),
             "wasm32" | "wasm" => Ok(Self::Wasm32),
+            "lto-thin" | "lto" => Ok(Self::LlvmLtoThin),
+            "lint" | "blood-lint" => Ok(Self::BloodLint),
             other => anyhow::bail!("unknown oracle mode: '{other}'"),
         }
     }
@@ -181,6 +203,7 @@ pub struct RunnerConfig {
     pub compiler: PathBuf,
     pub std_store: Option<PathBuf>,
     pub blood_cc: Option<PathBuf>,
+    pub work_root: Option<PathBuf>,
     pub timeout_sec: u64,
     pub jobs: usize,
 }
@@ -191,8 +214,28 @@ impl Default for RunnerConfig {
             compiler: PathBuf::from("blood"),
             std_store: None,
             blood_cc: None,
+            work_root: None,
             timeout_sec: 20,
             jobs: 2,
+        }
+    }
+}
+
+impl RunnerConfig {
+    /// Construct a `RunnerConfig` directly from a `bs_toolchain::ToolchainManifest`.
+    pub fn from_manifest(
+        manifest: &bs_toolchain::ToolchainManifest,
+        timeout_sec: u64,
+        jobs: usize,
+        work_root: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            compiler: manifest.compiler_bin.clone(),
+            std_store: manifest.std_store.clone(),
+            blood_cc: manifest.blood_cc.clone(),
+            work_root,
+            timeout_sec,
+            jobs,
         }
     }
 }
@@ -286,6 +329,19 @@ impl Runner {
 
     pub fn config(&self) -> &RunnerConfig {
         &self.cfg
+    }
+
+    /// Create an isolated scratch directory under `cfg.work_root` (disk-backed!) when configured,
+    /// avoiding RAM-backed `/tmp` tmpfs exhaustion during long fuzzing sessions.
+    pub fn make_temp_dir(&self) -> Result<TempDir> {
+        if let Some(ref root) = self.cfg.work_root {
+            fs::create_dir_all(root)
+                .with_context(|| format!("create work_root {}", root.display()))?;
+            tempfile::tempdir_in(root)
+                .with_context(|| format!("create temp dir in {}", root.display()))
+        } else {
+            TempDir::new().context("create temp dir")
+        }
     }
 
     pub fn write_package(dir: &Path, pkg_name: &str, source: &str) -> Result<()> {
@@ -525,7 +581,11 @@ impl Runner {
             OracleMode::Ubsan => {
                 extra_env.push(("BLOOD_RT_SCRUB", "1"));
             }
-            OracleMode::LlvmIrVerify | OracleMode::Wasm32 => unreachable!(),
+            OracleMode::LlvmIrVerify
+            | OracleMode::LlvmIrRel
+            | OracleMode::Wasm32
+            | OracleMode::LlvmLtoThin
+            | OracleMode::BloodLint => unreachable!(),
         }
 
         let per_test = self.cfg.timeout_sec.clamp(2, 600);
@@ -557,7 +617,11 @@ impl Runner {
             OracleMode::Ubsan => {
                 cmd.args(["--engine", "native", "--ubsan"]);
             }
-            OracleMode::LlvmIrVerify | OracleMode::Wasm32 => unreachable!(),
+            OracleMode::LlvmIrVerify
+            | OracleMode::LlvmIrRel
+            | OracleMode::Wasm32
+            | OracleMode::LlvmLtoThin
+            | OracleMode::BloodLint => unreachable!(),
         }
         cmd.args(["--timeout", &per_test.to_string()]);
 
@@ -676,6 +740,9 @@ impl Runner {
         mode: OracleMode,
         slot_count: usize,
     ) -> Result<ModeRun> {
+        if mode == OracleMode::BloodLint {
+            return self.run_lint_mode(workdir, db, slot_count);
+        }
         // Prepare an isolated copy with a synthetic `pub fn main() -> u8` entry if the package
         // does not already define `fn main(`.
         let main_path = workdir.join("src").join("main.blood");
@@ -686,7 +753,7 @@ impl Runner {
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|| "bsfuzz".to_string());
 
-        let ir_tmp = TempDir::new().context("ir verify temp dir")?;
+        let ir_tmp = self.make_temp_dir().context("ir verify temp dir")?;
         let ir_pkg = ir_tmp.path().join("pkg");
         let ir_db = ir_tmp.path().join("db");
         let ir_out = ir_tmp.path().join("ir_shards");
@@ -733,10 +800,21 @@ impl Runner {
             cmd.env("BLOOD_CC", cc);
         }
         cmd.arg("--db").arg(&ir_db).arg("build");
-        if mode == OracleMode::Wasm32 {
-            cmd.args(["--target", "wasm32-unknown-unknown"]);
+        match mode {
+            OracleMode::Wasm32 => {
+                cmd.args(["--target", "wasm32-unknown-unknown", "--emit", "ir"]);
+            }
+            OracleMode::LlvmIrRel => {
+                cmd.args(["--release", "--emit", "ir"]);
+            }
+            OracleMode::LlvmLtoThin => {
+                cmd.args(["--release", "--lto=thin", "--opt=3"]);
+            }
+            _ => {
+                cmd.args(["--emit", "ir"]);
+            }
         }
-        cmd.args(["--emit", "ir", &entry_sym, "-o"])
+        cmd.args([&entry_sym, "-o"])
             .arg(&ir_out)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -786,6 +864,18 @@ impl Runner {
                 parse_error: None,
                 outcomes: vec![outcome; slot_count],
                 raw_details: vec![combined; slot_count],
+                stderr: out.stderr,
+            });
+        }
+
+        if mode == OracleMode::LlvmLtoThin {
+            return Ok(ModeRun {
+                mode,
+                exit_code: Some(0),
+                timed_out: false,
+                parse_error: None,
+                outcomes: vec![Outcome::IrVerified { shards: 1 }; slot_count],
+                raw_details: vec!["lto-thin build succeeded".to_string(); slot_count],
                 stderr: out.stderr,
             });
         }
@@ -863,13 +953,62 @@ impl Runner {
         })
     }
 
+    /// Run `blood --json lint` and flag any compiler crash, trap, or malformed non-JSON exit.
+    fn run_lint_mode(&self, workdir: &Path, db: &Path, slot_count: usize) -> Result<ModeRun> {
+        let mut cmd = self.base_cmd(workdir, db, &[], false);
+        cmd.arg("lint");
+        let wall = (self.cfg.timeout_sec + 15).max(20);
+        let out = run_with_timeout(cmd, Duration::from_secs(wall))?;
+        if out.timed_out {
+            return Ok(ModeRun {
+                mode: OracleMode::BloodLint,
+                exit_code: None,
+                timed_out: true,
+                parse_error: None,
+                outcomes: vec![Outcome::Timeout; slot_count],
+                raw_details: vec![format!("blood lint timed out after {wall}s"); slot_count],
+                stderr: out.stderr,
+            });
+        }
+        let crashed = out.exit_code.is_none()
+            || matches!(out.exit_code, Some(c) if c >= 2)
+            || out.stderr.contains("blood trap:")
+            || looks_like_memory_safety_crash(&out.stderr, &out.stdout)
+            || parse_last_json::<serde_json::Value>(&out.stdout).is_none();
+        if crashed {
+            let detail = format!(
+                "blood lint crashed (exit={:?}): {}",
+                out.exit_code,
+                first_line(&out.stderr)
+            );
+            return Ok(ModeRun {
+                mode: OracleMode::BloodLint,
+                exit_code: out.exit_code,
+                timed_out: false,
+                parse_error: None,
+                outcomes: vec![Outcome::Crash { detail: detail.clone() }; slot_count],
+                raw_details: vec![detail; slot_count],
+                stderr: out.stderr,
+            });
+        }
+        Ok(ModeRun {
+            mode: OracleMode::BloodLint,
+            exit_code: out.exit_code,
+            timed_out: false,
+            parse_error: None,
+            outcomes: vec![Outcome::IrVerified { shards: 1 }; slot_count],
+            raw_details: vec!["lint ok".to_string(); slot_count],
+            stderr: out.stderr,
+        })
+    }
+
     /// Run a single self-contained `.blood` source across all requested modes in an isolated temp dir.
     pub fn evaluate_single(
         &self,
         source: &str,
         modes: &[OracleMode],
     ) -> Result<(CheckResult, Vec<ModeRun>)> {
-        let tmp = TempDir::new().context("create temp dir")?;
+        let tmp = self.make_temp_dir().context("create temp dir")?;
         let workdir = tmp.path().join("pkg");
         let db = tmp.path().join("db");
         Self::write_package(&workdir, "bs_eval", source)?;

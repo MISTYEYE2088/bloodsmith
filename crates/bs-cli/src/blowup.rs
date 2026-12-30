@@ -12,7 +12,6 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use tempfile::TempDir;
 
 #[derive(Debug, Clone, Copy)]
 pub struct BlowupFamily {
@@ -93,29 +92,21 @@ pub struct BlowupFamilyReport {
     pub reason: Option<String>,
 }
 
-/// Run all (or selected) scaling complexity families against `compiler`, recording any
+/// Run all (or selected) scaling complexity families against `runner_cfg`, recording any
 /// crash, timeout, RSS explosion (> `rss_limit_mb`), or super-quadratic step blowup as a
 /// standalone finding in `RunStore`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_hunt_blowup(
-    compiler: PathBuf,
-    std_store: Option<PathBuf>,
-    blood_cc: Option<PathBuf>,
+    runner_cfg: RunnerConfig,
     families_filter: Option<String>,
     also_build_ir: bool,
-    per_step_timeout_sec: u64,
     rss_limit_mb: u64,
     time_limit_ms: u128,
-    blood_jobs: usize,
     out_dir: PathBuf,
-) -> Result<()> {
-    let runner = Runner::new(RunnerConfig {
-        compiler: compiler.clone(),
-        std_store,
-        blood_cc,
-        timeout_sec: per_step_timeout_sec,
-        jobs: blood_jobs,
-    });
+) -> Result<Vec<BlowupFamilyReport>> {
+    let compiler = runner_cfg.compiler.clone();
+    let per_step_timeout_sec = runner_cfg.timeout_sec;
+    let runner = Runner::new(runner_cfg);
     let mut store = RunStore::open(
         &out_dir,
         &compiler,
@@ -149,7 +140,7 @@ pub fn run_hunt_blowup(
         for &n in fam.steps {
             let src = (fam.generator)(n);
             let loc = src.lines().count();
-            let tmp = TempDir::new()?;
+            let tmp = runner.make_temp_dir()?;
             let pkg = tmp.path().join("pkg");
             let db = tmp.path().join("db");
             Runner::write_package(&pkg, "bsblow", &src)?;
@@ -293,7 +284,7 @@ pub fn run_hunt_blowup(
 
     store.save_checkpoint(0)?;
     println!("{}", serde_json::to_string_pretty(&reports)?);
-    Ok(())
+    Ok(reports)
 }
 
 // =========================================================================

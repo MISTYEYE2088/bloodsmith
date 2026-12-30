@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/bs-ast",
+    "crates/bs-toolchain",
     "crates/bs-gen",
     "crates/bs-exec",
     "crates/bs-reduce",

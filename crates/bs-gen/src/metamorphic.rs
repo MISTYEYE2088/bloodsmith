@@ -905,11 +905,11 @@ pub fn mutate_corpus_source(src: &str) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ortho_ast::generate_ortho_ast_program;
+    use crate::synth::{synthesize_program, SynthProfile};
 
     #[test]
     fn all_seven_metamorphic_transforms_produce_valid_variants() {
-        let base = generate_ortho_ast_program(11);
+        let base = synthesize_program(SynthProfile::Full, 11);
         for &xf in ALL_SINGLE_PKG_TRANSFORMS {
             let mutated = apply_ast_transform(&base, xf)
                 .unwrap_or_else(|| panic!("expected transform {} to apply", xf.name()));

@@ -1,103 +1,97 @@
-//! Scope- and ownership-aware random Blood program generators.
+//! Unified clean-room Blood AST synthesis, Profiled EMI, Metamorphic transforms,
+//! 4-file incremental AST mutation, and adversarial soundness boundary probes.
 
-pub mod abi_diff;
-pub mod conc_ast;
-pub mod csmith;
-pub mod csmith_ast;
-pub mod ctx;
-pub mod deep_simd_closure;
-pub mod derive_roundtrip;
 pub mod emi;
 pub mod inc_ast;
-pub mod incremental;
 pub mod metamorphic;
-pub mod ortho_ast;
-pub mod own_ast;
-pub mod own_graph;
-pub mod prover;
 pub mod soundness;
+pub mod synth;
 
-use bs_ast::CaseUnit;
+use bs_ast::{CaseUnit, Program};
 use serde::{Deserialize, Serialize};
+use synth::SynthProfile;
 
-/// Fuzzing campaign selector.
+/// Fuzzing campaign selector (100% unified around clean-room `synth` + `Adversarial`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Campaign {
-    /// Campaign A: Adversarial & compositional safe-Blood ownership soundness hunter.
-    Soundness,
-    /// Campaign B: BIR numeric prover & checked arithmetic / bounds / contract hunter.
-    Prover,
-    /// Campaign C: Csmith-style random type-DAG, layout, niche, f16/f64, ABI & const parity hunter.
-    AbiDiff,
-    /// Campaign D: SIMD (`std.simd.*`), `f16` edge bits, nested `@inline` closures & `?`/`try`/`catch`.
-    SimdClosure,
-    /// Campaign E: True Csmith-style recursive typed-AST generator with SafeMath & const parity.
-    Csmith,
-    /// Campaign F: Deep folded sub-place ownership & collection (`Map`/`OrderedMap`/`SoA`/`Bytes`) churn.
-    OwnGraph,
-    /// Campaign G: `@derive(std.Json, bind.Pack, Eq, Ord, Hash, Default, Show)` roundtrip & algebraic laws.
-    DeriveRoundtrip,
-    /// Campaign H: Typed-AST Blood ownership & borrow-graph synthesizer (Rules 3, 4, 5, 8, 11, 12, 13, 14).
-    OwnAst,
-    /// Campaign I: Typed-AST structured concurrency synthesizer (`Tasks.Deterministic`, VM+native+x64+ASan).
-    ConcAst,
-    /// Campaign J: Native multi-threaded differential concurrency (`Tasks.Deterministic` vs `PoolTasks`).
-    ConcPool,
-    /// Campaign K: Unified orthogonal AST (generics + traits + refined + @align + simd + closures + Arena + interval-tracked raw checked arithmetic).
-    OrthoAst,
-    /// Campaign L: Unified orthogonal AST + structured concurrency (`@align` × `fork`/`scope`/`all` across `Deterministic == PoolTasks`).
-    OrthoConc,
-    /// Combined mix rotating across all single-file VM-compatible campaigns.
+    /// Full orthogonal random-topology Blood AST synthesis (generics, traits, refined, @align, simd, closures, Arena, interval raw math, const parity).
+    SynthFull,
+    /// Interval-tracked raw checked arithmetic, bounds elimination, and contract-heavy synthesis.
+    SynthProver,
+    /// Generic structs/enums, blanket trait impls, `view E` non-nullable projection, and higher-order closures.
+    SynthGenerics,
+    /// Deep Blood ownership Rules 1–16 (`view`, disjoint fields, `Box`, `Vec<view str>`, `Arena`, `defer`/`errdefer`).
+    SynthOwnership,
+    /// Native multi-threaded structured concurrency (`scope`/`fork`/`all`, `Tasks.Deterministic == PoolTasks`).
+    SynthConcurrency,
+    /// Adversarial boundary probes targeting ownership/lifetime rejection soundness.
+    Adversarial,
+    /// Combined mix rotating across all VM-compatible unified `synth` profiles.
     Mixed,
 }
 
 impl Campaign {
     pub fn name(self) -> &'static str {
         match self {
-            Self::Soundness => "soundness",
-            Self::Prover => "prover",
-            Self::AbiDiff => "abi-diff",
-            Self::SimdClosure => "simd-closure",
-            Self::Csmith => "csmith",
-            Self::OwnGraph => "own-graph",
-            Self::DeriveRoundtrip => "derive-roundtrip",
-            Self::OwnAst => "own-ast",
-            Self::ConcAst => "conc-ast",
-            Self::ConcPool => "conc-pool",
-            Self::OrthoAst => "ortho-ast",
-            Self::OrthoConc => "ortho-conc",
+            Self::SynthFull => "synth-full",
+            Self::SynthProver => "synth-prover",
+            Self::SynthGenerics => "synth-generics",
+            Self::SynthOwnership => "synth-ownership",
+            Self::SynthConcurrency => "synth-concurrency",
+            Self::Adversarial => "adversarial",
             Self::Mixed => "mixed",
         }
     }
+
+    pub fn parse_name(s: &str) -> Option<Self> {
+        match s.trim() {
+            "synth-full" | "full" | "ortho-ast" | "csmith" => Some(Self::SynthFull),
+            "synth-prover" | "prover" => Some(Self::SynthProver),
+            "synth-generics" | "generics" => Some(Self::SynthGenerics),
+            "synth-ownership" | "ownership" | "own-ast" => Some(Self::SynthOwnership),
+            "synth-concurrency" | "concurrency" | "conc-pool" | "ortho-conc" => {
+                Some(Self::SynthConcurrency)
+            }
+            "adversarial" | "soundness" => Some(Self::Adversarial),
+            "mixed" => Some(Self::Mixed),
+            _ => None,
+        }
+    }
+
+    pub fn synth_profile(self, seed: u64) -> Option<SynthProfile> {
+        match self {
+            Self::SynthFull => Some(SynthProfile::Full),
+            Self::SynthProver => Some(SynthProfile::ProverHeavy),
+            Self::SynthGenerics => Some(SynthProfile::GenericsHeavy),
+            Self::SynthOwnership => Some(SynthProfile::OwnershipHeavy),
+            Self::SynthConcurrency => Some(SynthProfile::ConcurrencyPool),
+            Self::Adversarial => None,
+            Self::Mixed => Some(match seed % 4 {
+                0 => SynthProfile::Full,
+                1 => SynthProfile::ProverHeavy,
+                2 => SynthProfile::GenericsHeavy,
+                _ => SynthProfile::OwnershipHeavy,
+            }),
+        }
+    }
+
+    pub fn requires_native(self) -> bool {
+        matches!(self, Self::SynthConcurrency)
+    }
+}
+
+/// Deterministically synthesize a typed `Program` for any `synth`-backed campaign.
+pub fn generate_program(campaign: Campaign, seed: u64) -> Option<Program> {
+    campaign
+        .synth_profile(seed)
+        .map(|p| synth::synthesize_program(p, seed))
 }
 
 /// Deterministically generate a single `CaseUnit` for `(campaign, seed)`.
 pub fn generate_case(campaign: Campaign, seed: u64) -> CaseUnit {
-    match campaign {
-        Campaign::Soundness => soundness::generate_soundness_case(seed),
-        Campaign::Prover => prover::generate_prover_case(seed),
-        Campaign::AbiDiff => abi_diff::generate_abi_diff_case(seed),
-        Campaign::SimdClosure => deep_simd_closure::generate_simd_closure_case(seed),
-        Campaign::Csmith => csmith_ast::generate_csmith_ast_case(seed),
-        Campaign::OwnGraph => own_graph::generate_own_graph_case(seed),
-        Campaign::DeriveRoundtrip => derive_roundtrip::generate_derive_roundtrip_case(seed),
-        Campaign::OwnAst => own_ast::generate_own_ast_case(seed),
-        Campaign::ConcAst => conc_ast::generate_conc_ast_case(seed),
-        Campaign::ConcPool => conc_ast::generate_conc_pool_case(seed),
-        Campaign::OrthoAst => ortho_ast::generate_ortho_ast_case(seed),
-        Campaign::OrthoConc => ortho_ast::generate_ortho_conc_case(seed),
-        Campaign::Mixed => match seed % 10 {
-            0 => soundness::generate_soundness_case(seed),
-            1 => prover::generate_prover_case(seed),
-            2 => abi_diff::generate_abi_diff_case(seed),
-            3 => deep_simd_closure::generate_simd_closure_case(seed),
-            4 => csmith_ast::generate_csmith_ast_case(seed),
-            5 => own_graph::generate_own_graph_case(seed),
-            6 => derive_roundtrip::generate_derive_roundtrip_case(seed),
-            7 => own_ast::generate_own_ast_case(seed),
-            8 => conc_ast::generate_conc_ast_case(seed),
-            _ => ortho_ast::generate_ortho_ast_case(seed),
-        },
+    match campaign.synth_profile(seed) {
+        Some(p) => synth::synthesize_case(p, seed),
+        None => soundness::generate_soundness_case(seed),
     }
 }

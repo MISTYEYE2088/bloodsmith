@@ -41,22 +41,9 @@ pub fn instrument_for_emi_probe(orig: &Program) -> (Program, usize) {
     // Const parity checks aren't needed during branch profiling.
     probe.const_checks.clear();
 
-    // Identify non-const, non-entry helper functions eligible for `mut bs_emi_hits: u64` threading.
-    let const_fns: BTreeSet<String> = probe
-        .functions
-        .iter()
-        .filter(|f| f.is_const_eligible || f.name == "const_kernel")
-        .map(|f| f.name.clone())
-        .collect();
-    // Thread `mut bs_emi_hits: u64` parameter into every non-const, non-generic helper.
-    let threaded_fns: BTreeSet<String> = probe
-        .functions
-        .iter()
-        .filter(|f| f.name != probe.entry_fn && !const_fns.contains(&f.name) && f.type_params.is_empty())
-        .map(|f| f.name.clone())
-        .collect();
+    let threaded_fns = compute_threaded_fns(&probe);
 
-    // Thread `mut bs_emi_hits: u64` parameter into every non-const helper.
+    // Thread `mut bs_emi_hits: u64` parameter into every eligible helper.
     for f in &mut probe.functions {
         if threaded_fns.contains(&f.name) {
             f.params.push(Param {
@@ -64,13 +51,12 @@ pub fn instrument_for_emi_probe(orig: &Program) -> (Program, usize) {
                 ty: Ty::u64(),
                 mode: ParamMode::Mut,
             });
-            // Strip `requires`/`ensures` on probe if any might interfere? No, they only read original params.
         }
     }
 
     let mut next_slot: usize = 0;
 
-    // Instrument non-const helper bodies + rewrite calls to threaded helpers.
+    // Instrument eligible helper bodies + rewrite calls to threaded helpers.
     for f in &mut probe.functions {
         if threaded_fns.contains(&f.name) {
             instrument_block(&mut f.body, &threaded_fns, &mut next_slot);
@@ -269,10 +255,10 @@ fn instrument_expr(e: &mut Expr, threaded: &BTreeSet<String>, next_slot: &mut us
             instrument_expr(else_expr, threaded, next_slot);
         }
         Expr::BlockExpr(blk)
-        | Expr::Fork(blk)
         | Expr::ScopeExpr { body: blk, .. }
-        | Expr::ProvideExpr { body: blk, .. }
-        | Expr::Closure { body: blk, .. } => instrument_block(blk, threaded, next_slot),
+        | Expr::ProvideExpr { body: blk, .. } => instrument_block(blk, threaded, next_slot),
+        // Do not thread `mut bs_emi_hits` into closures or forked tasks (capture/move safety).
+        Expr::Fork(_) | Expr::Closure { .. } => {}
         Expr::All(xs) => {
             for x in xs {
                 instrument_expr(x, threaded, next_slot);
@@ -309,13 +295,8 @@ pub fn mutate_emi_variant(
     prog.campaign = "emi".to_string();
     prog.tags.push(format!("emi-v{variant_seed}"));
 
-    let const_fns: BTreeSet<String> = prog
-        .functions
-        .iter()
-        .filter(|f| f.is_const_eligible || f.name == "const_kernel")
-        .map(|f| f.name.clone())
-        .collect();
     let entry_name = prog.entry_fn.clone();
+    let threaded_fns = compute_threaded_fns(&prog);
 
     let mut stats = EmiMutationStats::default();
     let mut next_slot: usize = 0;
@@ -323,7 +304,7 @@ pub fn mutate_emi_variant(
 
     // Walk in the EXACT same function & statement order as `instrument_for_emi_probe`!
     for f in &mut prog.functions {
-        if f.name == entry_name || const_fns.contains(&f.name) || !f.type_params.is_empty() {
+        if !threaded_fns.contains(&f.name) {
             continue;
         }
         let mut live_ints: Vec<(String, PrimTy, bool)> = f
@@ -364,6 +345,59 @@ pub fn mutate_emi_variant(
     (prog, stats)
 }
 
+/// Compute the exact set of non-entry helper functions eligible for `bs_emi_hits` threading.
+/// Excludes const-eligible, generic, `@inline` helpers, and the transitive closure of any helper
+/// called from non-threaded functions, impls, layers, closures, or `fork` blocks.
+fn compute_threaded_fns(prog: &Program) -> BTreeSet<String> {
+    let mut non_threaded: BTreeSet<String> = prog
+        .functions
+        .iter()
+        .filter(|f| {
+            f.name != prog.entry_fn
+                && (f.is_const_eligible
+                    || f.name == "const_kernel"
+                    || !f.type_params.is_empty()
+                    || f.attrs.inline)
+        })
+        .map(|f| f.name.clone())
+        .collect();
+
+    for im in &prog.types.impls {
+        for m in &im.methods {
+            collect_block_callees(&m.body, &mut non_threaded);
+        }
+    }
+    for l in &prog.types.layers {
+        for op in &l.ops {
+            collect_block_callees(&op.body, &mut non_threaded);
+        }
+    }
+    // Any helper called from inside a Closure or Fork cannot take `mut bs_emi_hits`.
+    for f in &prog.functions {
+        collect_isolated_region_callees(&f.body, &mut non_threaded);
+    }
+
+    // Transitive closure: if a non-threaded helper calls another helper, that callee must also be non-threaded.
+    loop {
+        let before = non_threaded.len();
+        let snapshot: Vec<String> = non_threaded.iter().cloned().collect();
+        for f in &prog.functions {
+            if snapshot.iter().any(|n| n == &f.name) {
+                collect_block_callees(&f.body, &mut non_threaded);
+            }
+        }
+        if non_threaded.len() == before {
+            break;
+        }
+    }
+
+    prog.functions
+        .iter()
+        .filter(|f| f.name != prog.entry_fn && !non_threaded.contains(&f.name))
+        .map(|f| f.name.clone())
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn mutate_block(
     blk: &mut Block,
@@ -377,48 +411,53 @@ fn mutate_block(
 ) {
     let saved_len = live_ints.len();
     for st in &mut blk.stmts {
-        // Track mutable int locals declared before subsequent `if` statements so dead-branch
-        // Athena mutations can legally read AND mutate real live outer variables!
+        // 1. Recurse into `st` BEFORE exposing any `let` binding it introduces so initializers
+        //    never see their own LHS variable in `live_ints`.
+        mutate_stmt(st, live_ints, hits, next_slot, next_tmp, rng, stats);
+
+        // 2. Hermes live-wrapping: wrap selected top-level `Assign` statements inline while
+        //    `live_ints` contains ONLY variables already declared prior to this statement.
+        if allow_live_wrap && matches!(st, Stmt::Assign { .. }) && rng.gen_bool(0.18) {
+            let inner = st.clone();
+            let k = rng.gen_range(1u64..1000);
+            let opaque_true = Expr::Binary(
+                BinOp::Eq,
+                Box::new(Expr::BlackBox(
+                    PrimTy::U64,
+                    Box::new(Expr::Lit(Literal::U64(k))),
+                )),
+                Box::new(Expr::Lit(Literal::U64(k))),
+            );
+            let else_stmts = synthesize_dead_stmts(live_ints, next_tmp, rng);
+            *st = Stmt::If {
+                emi_id: None,
+                cond: opaque_true,
+                then_blk: Block::from_stmts(vec![inner]),
+                else_blk: if else_stmts.is_empty() {
+                    None
+                } else {
+                    Some(Block::from_stmts(else_stmts))
+                },
+            };
+            stats.live_stmts_wrapped += 1;
+        }
+
+        // 3. Expose mutable primitive-int `let` locals to subsequent statements in this block.
         if let Stmt::Let { name, ty, .. } = st {
             if let Some(p) = ty.prim_int() {
                 live_ints.push((name.clone(), p, true));
             }
         }
-        mutate_stmt(st, live_ints, hits, next_slot, next_tmp, rng, stats);
     }
 
-    // Hermes live-wrapping: wrap a few top-level non-decl assignment statements in an opaque
-    // always-true runtime predicate (`std.u64.black_box(1u64) == 1u64`) to perturb CFG/SSA!
-    if allow_live_wrap && !blk.stmts.is_empty() {
-        for st in &mut blk.stmts {
-            if matches!(st, Stmt::Assign { .. }) && rng.gen_bool(0.18) {
-                let inner = st.clone();
-                let k = rng.gen_range(1u64..1000);
-                let opaque_true = Expr::Binary(
-                    BinOp::Eq,
-                    Box::new(Expr::BlackBox(PrimTy::U64, Box::new(Expr::Lit(Literal::U64(k))))),
-                    Box::new(Expr::Lit(Literal::U64(k))),
-                );
-                // Also synthesize an always-dead else branch perturbing a live int!
-                let else_stmts = synthesize_dead_stmts(live_ints, next_tmp, rng);
-                *st = Stmt::If {
-                    emi_id: None,
-                    cond: opaque_true,
-                    then_blk: Block::from_stmts(vec![inner]),
-                    else_blk: if else_stmts.is_empty() {
-                        None
-                    } else {
-                        Some(Block::from_stmts(else_stmts))
-                    },
-                };
-                stats.live_stmts_wrapped += 1;
-            }
-        }
+    if let Some(ref mut tail) = blk.tail {
+        mutate_expr(tail, live_ints, hits, next_slot, next_tmp, rng, stats);
     }
 
     live_ints.truncate(saved_len);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mutate_stmt(
     st: &mut Stmt,
     live_ints: &mut Vec<(String, PrimTy, bool)>,
@@ -428,13 +467,21 @@ fn mutate_stmt(
     rng: &mut ChaCha8Rng,
     stats: &mut EmiMutationStats,
 ) {
+    // Walk sub-expressions and sub-blocks in the EXACT same pre-order as `instrument_stmt`!
     match st {
+        Stmt::Let { init, .. }
+        | Stmt::LetTuple { init, .. }
+        | Stmt::Assign { value: init, .. }
+        | Stmt::Expr(init) => {
+            mutate_expr(init, live_ints, hits, next_slot, next_tmp, rng, stats);
+        }
         Stmt::If {
             emi_id,
+            cond,
             then_blk,
             else_blk,
-            ..
         } => {
+            mutate_expr(cond, live_ints, hits, next_slot, next_tmp, rng, stats);
             let slot_opt = if emi_id.is_some() && *next_slot < MAX_EMI_SLOTS {
                 let s = *next_slot;
                 *next_slot += 1;
@@ -442,7 +489,6 @@ fn mutate_stmt(
             } else {
                 None
             };
-            // Recurse first to keep exact pre-order slot numbering matching `instrument_stmt`!
             mutate_block(then_blk, live_ints, hits, next_slot, next_tmp, rng, stats, false);
             if let Some(ref mut eb) = else_blk {
                 mutate_block(eb, live_ints, hits, next_slot, next_tmp, rng, stats, false);
@@ -471,10 +517,33 @@ fn mutate_stmt(
                 }
             }
         }
-        Stmt::While { body, .. }
-        | Stmt::ForRange { body, .. }
-        | Stmt::Loop { body, .. }
-        | Stmt::Defer { body }
+        Stmt::While { cond, body, .. } => {
+            mutate_expr(cond, live_ints, hits, next_slot, next_tmp, rng, stats);
+            mutate_block(body, live_ints, hits, next_slot, next_tmp, rng, stats, false);
+        }
+        Stmt::ForRange {
+            start, end, body, ..
+        } => {
+            mutate_expr(start, live_ints, hits, next_slot, next_tmp, rng, stats);
+            mutate_expr(end, live_ints, hits, next_slot, next_tmp, rng, stats);
+            mutate_block(body, live_ints, hits, next_slot, next_tmp, rng, stats, false);
+        }
+        Stmt::Loop { inits, body } => {
+            for (_, _, e) in inits {
+                mutate_expr(e, live_ints, hits, next_slot, next_tmp, rng, stats);
+            }
+            mutate_block(body, live_ints, hits, next_slot, next_tmp, rng, stats, false);
+        }
+        Stmt::Match { scrutinee, arms } => {
+            mutate_expr(scrutinee, live_ints, hits, next_slot, next_tmp, rng, stats);
+            for a in arms {
+                if let Some(ref mut g) = a.guard {
+                    mutate_expr(g, live_ints, hits, next_slot, next_tmp, rng, stats);
+                }
+                mutate_block(&mut a.body, live_ints, hits, next_slot, next_tmp, rng, stats, false);
+            }
+        }
+        Stmt::Defer { body }
         | Stmt::ErrDefer { body }
         | Stmt::Scope { body, .. } => {
             mutate_block(body, live_ints, hits, next_slot, next_tmp, rng, stats, false);
@@ -482,22 +551,28 @@ fn mutate_stmt(
         Stmt::Provide { body, .. } => {
             mutate_block(body, live_ints, hits, next_slot, next_tmp, rng, stats, true);
         }
-        Stmt::Match { arms, .. } => {
-            for a in arms {
-                mutate_block(&mut a.body, live_ints, hits, next_slot, next_tmp, rng, stats, false);
+        Stmt::Return(opt) | Stmt::Break(opt) => {
+            if let Some(e) = opt {
+                mutate_expr(e, live_ints, hits, next_slot, next_tmp, rng, stats);
             }
         }
-        Stmt::Let { init, .. }
-        | Stmt::LetTuple { init, .. }
-        | Stmt::Assign { value: init, .. }
-        | Stmt::Expr(init) => {
-            mutate_expr_blocks(init, live_ints, hits, next_slot, next_tmp, rng, stats);
+        Stmt::Fail(e) | Stmt::Assert(e) => {
+            mutate_expr(e, live_ints, hits, next_slot, next_tmp, rng, stats);
         }
-        _ => {}
+        Stmt::AssertEq { lhs, rhs } => {
+            mutate_expr(lhs, live_ints, hits, next_slot, next_tmp, rng, stats);
+            mutate_expr(rhs, live_ints, hits, next_slot, next_tmp, rng, stats);
+        }
+        Stmt::Continue(args) => {
+            for e in args {
+                mutate_expr(e, live_ints, hits, next_slot, next_tmp, rng, stats);
+            }
+        }
     }
 }
 
-fn mutate_expr_blocks(
+#[allow(clippy::too_many_arguments)]
+fn mutate_expr(
     e: &mut Expr,
     live_ints: &mut Vec<(String, PrimTy, bool)>,
     hits: u64,
@@ -506,10 +581,75 @@ fn mutate_expr_blocks(
     rng: &mut ChaCha8Rng,
     stats: &mut EmiMutationStats,
 ) {
+    // Exact pre-order mirror of `instrument_expr`.
     match e {
-        Expr::BlockExpr(blk) => {
+        Expr::UserCall { args, .. }
+        | Expr::GenericCall { args, .. }
+        | Expr::AssocCall { args, .. }
+        | Expr::BuiltinCall { args, .. } => {
+            for a in args {
+                mutate_expr(&mut a.expr, live_ints, hits, next_slot, next_tmp, rng, stats);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            mutate_expr(receiver, live_ints, hits, next_slot, next_tmp, rng, stats);
+            for a in args {
+                mutate_expr(&mut a.expr, live_ints, hits, next_slot, next_tmp, rng, stats);
+            }
+        }
+        Expr::Unary(_, inner)
+        | Expr::Cast { expr: inner, .. }
+        | Expr::OptionSome(inner)
+        | Expr::BlackBox(_, inner)
+        | Expr::SafeIdx { idx: inner, .. } => {
+            mutate_expr(inner, live_ints, hits, next_slot, next_tmp, rng, stats);
+        }
+        Expr::Binary(_, l, r)
+        | Expr::SafeMath(_, _, l, r)
+        | Expr::SafeFloat(_, _, l, r)
+        | Expr::Coalesce { lhs: l, rhs: r }
+        | Expr::HashMix(l, r) => {
+            mutate_expr(l, live_ints, hits, next_slot, next_tmp, rng, stats);
+            mutate_expr(r, live_ints, hits, next_slot, next_tmp, rng, stats);
+        }
+        Expr::StructLit { fields, rest, .. } => {
+            for (_, v) in fields {
+                mutate_expr(v, live_ints, hits, next_slot, next_tmp, rng, stats);
+            }
+            if let Some(r) = rest {
+                mutate_expr(r, live_ints, hits, next_slot, next_tmp, rng, stats);
+            }
+        }
+        Expr::EnumLit { fields, .. }
+        | Expr::GenericStructLit { fields, .. }
+        | Expr::GenericEnumLit { fields, .. } => {
+            for (_, v) in fields {
+                mutate_expr(v, live_ints, hits, next_slot, next_tmp, rng, stats);
+            }
+        }
+        Expr::TupleLit(xs)
+        | Expr::ArrayLit(xs)
+        | Expr::VecLit { elems: xs, .. }
+        | Expr::All(xs) => {
+            for x in xs {
+                mutate_expr(x, live_ints, hits, next_slot, next_tmp, rng, stats);
+            }
+        }
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            mutate_expr(cond, live_ints, hits, next_slot, next_tmp, rng, stats);
+            mutate_expr(then_expr, live_ints, hits, next_slot, next_tmp, rng, stats);
+            mutate_expr(else_expr, live_ints, hits, next_slot, next_tmp, rng, stats);
+        }
+        Expr::BlockExpr(blk)
+        | Expr::ScopeExpr { body: blk, .. }
+        | Expr::ProvideExpr { body: blk, .. } => {
             mutate_block(blk, live_ints, hits, next_slot, next_tmp, rng, stats, false);
         }
+        Expr::Fork(_) | Expr::Closure { .. } => {}
         Expr::TryCatch {
             try_blk,
             catch_arms,
@@ -519,7 +659,12 @@ fn mutate_expr_blocks(
                 mutate_block(&mut a.body, live_ints, hits, next_slot, next_tmp, rng, stats, false);
             }
         }
-        _ => {}
+        Expr::StrSliceView { base, lo, hi } => {
+            mutate_expr(base, live_ints, hits, next_slot, next_tmp, rng, stats);
+            mutate_expr(lo, live_ints, hits, next_slot, next_tmp, rng, stats);
+            mutate_expr(hi, live_ints, hits, next_slot, next_tmp, rng, stats);
+        }
+        Expr::Lit(_) | Expr::Place(_) | Expr::OptionNone(_) | Expr::ConstRef(_) | Expr::MovePlace(_) => {}
     }
 }
 
@@ -531,9 +676,9 @@ fn apply_dead_branch_mutation(
     stats: &mut EmiMutationStats,
 ) {
     let roll = rng.gen_range(0..100);
-    if roll < 35 && !blk.stmts.is_empty() {
-        // Orion: prune random dead statements (never drop a `let` still referenced later in same block
-        // -> safest & cleanest Orion prune removes a random suffix or clears the whole dead block!).
+    if roll < 35 && blk.tail.is_none() && !blk.stmts.is_empty() {
+        // Orion: prune random dead statements (suffix truncation can never leave a later
+        // statement dangling on a dropped `let`, and `blk.tail.is_none()` ensures no tail ref).
         let keep = rng.gen_range(0..blk.stmts.len());
         blk.stmts.truncate(keep);
         stats.branches_pruned += 1;
@@ -708,23 +853,403 @@ fn small_const(p: PrimTy, v: i64) -> Expr {
     }
 }
 
+fn collect_block_callees(blk: &Block, out: &mut BTreeSet<String>) {
+    for st in &blk.stmts {
+        collect_stmt_callees(st, out);
+    }
+    if let Some(ref tail) = blk.tail {
+        collect_expr_callees(tail, out);
+    }
+}
+
+fn collect_stmt_callees(st: &Stmt, out: &mut BTreeSet<String>) {
+    match st {
+        Stmt::Let { init, .. }
+        | Stmt::LetTuple { init, .. }
+        | Stmt::Assign { value: init, .. }
+        | Stmt::Expr(init)
+        | Stmt::Fail(init)
+        | Stmt::Assert(init) => collect_expr_callees(init, out),
+        Stmt::AssertEq { lhs, rhs } => {
+            collect_expr_callees(lhs, out);
+            collect_expr_callees(rhs, out);
+        }
+        Stmt::If {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            collect_expr_callees(cond, out);
+            collect_block_callees(then_blk, out);
+            if let Some(eb) = else_blk {
+                collect_block_callees(eb, out);
+            }
+        }
+        Stmt::While { cond, body, .. } => {
+            collect_expr_callees(cond, out);
+            collect_block_callees(body, out);
+        }
+        Stmt::ForRange {
+            start, end, body, ..
+        } => {
+            collect_expr_callees(start, out);
+            collect_expr_callees(end, out);
+            collect_block_callees(body, out);
+        }
+        Stmt::Loop { inits, body } => {
+            for (_, _, e) in inits {
+                collect_expr_callees(e, out);
+            }
+            collect_block_callees(body, out);
+        }
+        Stmt::Match { scrutinee, arms } => {
+            collect_expr_callees(scrutinee, out);
+            for a in arms {
+                if let Some(ref g) = a.guard {
+                    collect_expr_callees(g, out);
+                }
+                collect_block_callees(&a.body, out);
+            }
+        }
+        Stmt::Defer { body }
+        | Stmt::ErrDefer { body }
+        | Stmt::Provide { body, .. }
+        | Stmt::Scope { body, .. } => collect_block_callees(body, out),
+        Stmt::Return(opt) | Stmt::Break(opt) => {
+            if let Some(e) = opt {
+                collect_expr_callees(e, out);
+            }
+        }
+        Stmt::Continue(xs) => {
+            for e in xs {
+                collect_expr_callees(e, out);
+            }
+        }
+    }
+}
+
+fn collect_expr_callees(e: &Expr, out: &mut BTreeSet<String>) {
+    match e {
+        Expr::UserCall { callee, args, .. } | Expr::GenericCall { callee, args, .. } => {
+            out.insert(callee.clone());
+            for a in args {
+                collect_expr_callees(&a.expr, out);
+            }
+        }
+        Expr::BuiltinCall { args, .. } | Expr::AssocCall { args, .. } => {
+            for a in args {
+                collect_expr_callees(&a.expr, out);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_expr_callees(receiver, out);
+            for a in args {
+                collect_expr_callees(&a.expr, out);
+            }
+        }
+        Expr::Unary(_, x)
+        | Expr::Cast { expr: x, .. }
+        | Expr::OptionSome(x)
+        | Expr::BlackBox(_, x)
+        | Expr::SafeIdx { idx: x, .. } => collect_expr_callees(x, out),
+        Expr::Binary(_, l, r)
+        | Expr::SafeMath(_, _, l, r)
+        | Expr::SafeFloat(_, _, l, r)
+        | Expr::Coalesce { lhs: l, rhs: r }
+        | Expr::HashMix(l, r) => {
+            collect_expr_callees(l, out);
+            collect_expr_callees(r, out);
+        }
+        Expr::StructLit { fields, rest, .. } => {
+            for (_, v) in fields {
+                collect_expr_callees(v, out);
+            }
+            if let Some(r) = rest {
+                collect_expr_callees(r, out);
+            }
+        }
+        Expr::GenericStructLit { fields, .. }
+        | Expr::EnumLit { fields, .. }
+        | Expr::GenericEnumLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_expr_callees(v, out);
+            }
+        }
+        Expr::TupleLit(xs) | Expr::ArrayLit(xs) | Expr::VecLit { elems: xs, .. } | Expr::All(xs) => {
+            for x in xs {
+                collect_expr_callees(x, out);
+            }
+        }
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_expr_callees(cond, out);
+            collect_expr_callees(then_expr, out);
+            collect_expr_callees(else_expr, out);
+        }
+        Expr::BlockExpr(b)
+        | Expr::Fork(b)
+        | Expr::ScopeExpr { body: b, .. }
+        | Expr::ProvideExpr { body: b, .. }
+        | Expr::Closure { body: b, .. } => collect_block_callees(b, out),
+        Expr::TryCatch {
+            try_blk,
+            catch_arms,
+        } => {
+            collect_block_callees(try_blk, out);
+            for a in catch_arms {
+                collect_block_callees(&a.body, out);
+            }
+        }
+        Expr::StrSliceView { base, lo, hi } => {
+            collect_expr_callees(base, out);
+            collect_expr_callees(lo, out);
+            collect_expr_callees(hi, out);
+        }
+        Expr::Lit(_) | Expr::Place(_) | Expr::OptionNone(_) | Expr::ConstRef(_) | Expr::MovePlace(_) => {}
+    }
+}
+
+/// Collect callees reachable ONLY inside `Expr::Closure` or `Expr::Fork` sub-trees so
+/// `bs_emi_hits` is never threaded into helpers called from isolated regions.
+fn collect_isolated_region_callees(blk: &Block, out: &mut BTreeSet<String>) {
+    for st in &blk.stmts {
+        collect_isolated_stmt(st, out);
+    }
+    if let Some(ref t) = blk.tail {
+        collect_isolated_expr(t, out);
+    }
+}
+
+fn collect_isolated_stmt(st: &Stmt, out: &mut BTreeSet<String>) {
+    match st {
+        Stmt::Let { init, .. }
+        | Stmt::LetTuple { init, .. }
+        | Stmt::Assign { value: init, .. }
+        | Stmt::Expr(init)
+        | Stmt::Fail(init)
+        | Stmt::Assert(init) => collect_isolated_expr(init, out),
+        Stmt::If {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            collect_isolated_expr(cond, out);
+            collect_isolated_region_callees(then_blk, out);
+            if let Some(eb) = else_blk {
+                collect_isolated_region_callees(eb, out);
+            }
+        }
+        Stmt::While { cond, body, .. } => {
+            collect_isolated_expr(cond, out);
+            collect_isolated_region_callees(body, out);
+        }
+        Stmt::ForRange {
+            start, end, body, ..
+        } => {
+            collect_isolated_expr(start, out);
+            collect_isolated_expr(end, out);
+            collect_isolated_region_callees(body, out);
+        }
+        Stmt::Loop { inits, body } => {
+            for (_, _, e) in inits {
+                collect_isolated_expr(e, out);
+            }
+            collect_isolated_region_callees(body, out);
+        }
+        Stmt::Match { scrutinee, arms } => {
+            collect_isolated_expr(scrutinee, out);
+            for a in arms {
+                if let Some(ref g) = a.guard {
+                    collect_isolated_expr(g, out);
+                }
+                collect_isolated_region_callees(&a.body, out);
+            }
+        }
+        Stmt::Defer { body }
+        | Stmt::ErrDefer { body }
+        | Stmt::Provide { body, .. }
+        | Stmt::Scope { body, .. } => collect_isolated_region_callees(body, out),
+        Stmt::Return(opt) | Stmt::Break(opt) => {
+            if let Some(e) = opt {
+                collect_isolated_expr(e, out);
+            }
+        }
+        Stmt::AssertEq { lhs, rhs } => {
+            collect_isolated_expr(lhs, out);
+            collect_isolated_expr(rhs, out);
+        }
+        Stmt::Continue(xs) => {
+            for e in xs {
+                collect_isolated_expr(e, out);
+            }
+        }
+    }
+}
+
+fn collect_isolated_expr(e: &Expr, out: &mut BTreeSet<String>) {
+    match e {
+        Expr::Fork(b) | Expr::Closure { body: b, .. } => collect_block_callees(b, out),
+        Expr::BlockExpr(b) | Expr::ScopeExpr { body: b, .. } | Expr::ProvideExpr { body: b, .. } => {
+            collect_isolated_region_callees(b, out);
+        }
+        Expr::TryCatch {
+            try_blk,
+            catch_arms,
+        } => {
+            collect_isolated_region_callees(try_blk, out);
+            for a in catch_arms {
+                collect_isolated_region_callees(&a.body, out);
+            }
+        }
+        Expr::UserCall { args, .. }
+        | Expr::GenericCall { args, .. }
+        | Expr::AssocCall { args, .. }
+        | Expr::BuiltinCall { args, .. } => {
+            for a in args {
+                collect_isolated_expr(&a.expr, out);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_isolated_expr(receiver, out);
+            for a in args {
+                collect_isolated_expr(&a.expr, out);
+            }
+        }
+        Expr::Unary(_, x)
+        | Expr::Cast { expr: x, .. }
+        | Expr::OptionSome(x)
+        | Expr::BlackBox(_, x)
+        | Expr::SafeIdx { idx: x, .. } => collect_isolated_expr(x, out),
+        Expr::Binary(_, l, r)
+        | Expr::SafeMath(_, _, l, r)
+        | Expr::SafeFloat(_, _, l, r)
+        | Expr::Coalesce { lhs: l, rhs: r }
+        | Expr::HashMix(l, r) => {
+            collect_isolated_expr(l, out);
+            collect_isolated_expr(r, out);
+        }
+        Expr::StructLit { fields, rest, .. } => {
+            for (_, v) in fields {
+                collect_isolated_expr(v, out);
+            }
+            if let Some(r) = rest {
+                collect_isolated_expr(r, out);
+            }
+        }
+        Expr::GenericStructLit { fields, .. }
+        | Expr::EnumLit { fields, .. }
+        | Expr::GenericEnumLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_isolated_expr(v, out);
+            }
+        }
+        Expr::TupleLit(xs) | Expr::ArrayLit(xs) | Expr::VecLit { elems: xs, .. } | Expr::All(xs) => {
+            for x in xs {
+                collect_isolated_expr(x, out);
+            }
+        }
+        Expr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_isolated_expr(cond, out);
+            collect_isolated_expr(then_expr, out);
+            collect_isolated_expr(else_expr, out);
+        }
+        Expr::StrSliceView { base, lo, hi } => {
+            collect_isolated_expr(base, out);
+            collect_isolated_expr(lo, out);
+            collect_isolated_expr(hi, out);
+        }
+        Expr::Lit(_) | Expr::Place(_) | Expr::OptionNone(_) | Expr::ConstRef(_) | Expr::MovePlace(_) => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::csmith_ast::generate_csmith_program;
-    use crate::ctx::GenConfig;
+    use crate::synth::{synthesize_program, SynthProfile};
 
     #[test]
     fn emi_probe_and_mutation_preserve_valid_ast_structure() {
-        let orig = generate_csmith_program(7, &GenConfig::default());
+        let orig = synthesize_program(SynthProfile::Full, 1);
         let (probe, slots) = instrument_for_emi_probe(&orig);
         assert!(slots > 0, "expected profiled if-statements");
         assert!(probe.render_standalone().contains("bs_emi_hits"));
 
         // Pretend half the branches were dead (hits = 0x5555_5555_5555_5555).
         let (mutated, st) = mutate_emi_variant(&orig, 0x5555_5555_5555_5555u64, 99);
+        assert_eq!(
+            slots, st.profiled_if_stmts,
+            "probe and mutator must count identical EMI slots"
+        );
         assert!(st.dead_branches_found > 0);
         assert!(st.branches_pruned + st.branches_augmented + st.live_stmts_wrapped > 0);
         assert!(mutated.render_standalone().contains("fn case_0() -> u64"));
+
+        // Verify >= 8 of 10 random seeds yield profiled EMI branches.
+        let with_slots = (1..=10)
+            .filter(|&s| instrument_for_emi_probe(&synthesize_program(SynthProfile::Full, s)).1 > 0)
+            .count();
+        assert!(with_slots >= 8, "expected >= 8/10 seeds to have EMI slots, got {with_slots}");
+    }
+
+    #[test]
+    fn emi_probe_and_mutator_lockstep_slot_count_across_profiles() {
+        let profiles = [
+            SynthProfile::Full,
+            SynthProfile::ProverHeavy,
+            SynthProfile::GenericsHeavy,
+            SynthProfile::OwnershipHeavy,
+        ];
+        for prof in profiles {
+            for seed in 1..=25u64 {
+                let orig = synthesize_program(prof, seed);
+                let (_, probe_slots) = instrument_for_emi_probe(&orig);
+                let (_, st) = mutate_emi_variant(&orig, 0xAAAA_5555_AAAA_5555u64, seed * 31 + 7);
+                assert_eq!(
+                    probe_slots, st.profiled_if_stmts,
+                    "slot drift on profile={prof:?} seed={seed}: probe={probe_slots} mutate={}",
+                    st.profiled_if_stmts
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn emi_hermes_never_references_local_before_declaration_seed_607() {
+        // Regression test for seed 607 where Hermes live-wrapping previously read `v340`
+        // before `let v340: i64 = ...` was declared.
+        let orig = synthesize_program(SynthProfile::Full, 607);
+        for v in 0..8u64 {
+            let (mutated, _) = mutate_emi_variant(&orig, 0x5555_5555_5555_5555u64, 607 * 100 + v);
+            let src = mutated.render_standalone();
+            // Verify every `let v<N>:` appears before any use of `v<N>` inside `case_0`.
+            if let Some(entry_start) = src.find("fn case_0()") {
+                let entry_src = &src[entry_start..];
+                for line in entry_src.lines() {
+                    let trimmed = line.trim();
+                    if let Some(rest) = trimmed.strip_prefix("let ") {
+                        if let Some(name) = rest.split(':').next().map(str::trim) {
+                            if name.starts_with('v') && name[1..].chars().all(|c| c.is_ascii_digit()) {
+                                let decl_pos = entry_src.find(trimmed).unwrap();
+                                let prefix = &entry_src[..decl_pos];
+                                let pat = format!("({name},");
+                                assert!(
+                                    !prefix.contains(&pat),
+                                    "seed 607 variant {v} referenced {name} before its declaration"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

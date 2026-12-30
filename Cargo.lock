@@ -89,6 +89,7 @@ dependencies = [
  "bs-exec",
  "bs-gen",
  "bs-reduce",
+ "bs-toolchain",
  "clap",
  "rayon",
  "serde",
@@ -103,6 +104,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bs-ast",
+ "bs-toolchain",
  "serde",
  "serde_json",
  "tempfile",
@@ -126,6 +128,16 @@ dependencies = [
  "bs-ast",
  "bs-exec",
  "serde",
+ "tempfile",
+]
+
+[[package]]
+name = "bs-toolchain"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 

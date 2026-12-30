@@ -14,6 +14,7 @@ bs-ast = { path = "../bs-ast" }
 bs-exec = { path = "../bs-exec" }
 bs-gen = { path = "../bs-gen" }
 bs-reduce = { path = "../bs-reduce" }
+bs-toolchain = { path = "../bs-toolchain" }
 clap.workspace = true
 rayon.workspace = true
 serde.workspace = true
