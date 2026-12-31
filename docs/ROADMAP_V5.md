@@ -10,6 +10,7 @@ During a 30-minute low-footprint `marathon` on `blood 0.0.28 @ 363cc03982c7`, Bl
 
 - **[anomalyco/blood#13432](https://github.com/anomalyco/blood/issues/13432)**: Self-referential `struct`/`enum` field default calling a helper `fn`, inherent method, or `const` fails `[check]` with self-contradictory `type_mismatch: expected T, found T`.
 - **[anomalyco/blood#13433](https://github.com/anomalyco/blood/issues/13433)**: Mutually recursive `struct`/`enum` family whose field default calls a helper `fn` or `const` fails `[contract]` with misleading `unsupported_type` on every member of the SCC.
+- **[anomalyco/blood#13438](https://github.com/anomalyco/blood/issues/13438)**: C FFI `sret` calls (`extern service` and `@indirect` C callbacks returning `>16`-byte `@repr(C)` structs) emit LLVM 18's `writable` attribute (`ptr noalias nonnull writable sret(...)`), breaking builds on Clang 16/17 despite Blood's documented Clang 16+ support.
 
 **Root cause in BloodSmith v4**:
 1. `bs-gen/src/synth` still composes mostly **intra-function sequential islands** (`acc = bs_mix(acc, <feature>)`) over acyclic, topologically-sorted declarations. It never builds mixed-kind declaration cycles (`struct`/`enum` ↔ field default `fn`/`const` ↔ mutually recursive sibling types).

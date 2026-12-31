@@ -124,6 +124,7 @@ nice -n 15 ./target/release/bloodsmith hunt-corpus \
 - [anomalyco/blood#12600](https://github.com/anomalyco/blood/issues/12600) — `blood check` memory and time blow up as $O(D^2 \cdot E^2)$ for `defer`/`errdefer` with explicit `return`, `fail`, or `break` exits
 - [anomalyco/blood#13432](https://github.com/anomalyco/blood/issues/13432) — Self-referential struct or enum field default via `fn` or `const` fails `[check]` with self-contradictory `expected T, found T`
 - [anomalyco/blood#13433](https://github.com/anomalyco/blood/issues/13433) — Mutually recursive structs with a helper `fn` or `const` field default fail `[contract]` with misleading `unsupported_type`
+- [anomalyco/blood#13438](https://github.com/anomalyco/blood/issues/13438) — C FFI `sret` calls (`extern service` and `@indirect` callbacks returning `>16`-byte structs) emit LLVM 18's `writable` attribute, breaking builds with Clang 16/17
 
 ## Roadmap
 
