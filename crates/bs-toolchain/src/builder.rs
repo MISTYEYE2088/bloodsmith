@@ -1,16 +1,12 @@
 //! Automated, version-pinned Blood compiler build and cache orchestration.
 
-use crate::fs_util::{
-    absolutize, default_cache_root, is_executable_file, remove_dir_all_writable,
-};
+use crate::fs_util::{absolutize, default_cache_root, is_executable_file, remove_dir_all_writable};
 use crate::manifest::{
     probe_blood_version_with_timeout, read_manifest_file, save_manifest, ToolchainManifest,
     MANIFEST_FILE_NAME,
 };
 use crate::process::{format_failure_diagnostics, run_command_with_timeout};
-use crate::sancov::{
-    ensure_sancov_cc_wrapper_with_timeout, COV_OUT_ENV, SANCOV_COMPILE_TIMEOUT,
-};
+use crate::sancov::{ensure_sancov_cc_wrapper_with_timeout, COV_OUT_ENV, SANCOV_COMPILE_TIMEOUT};
 use crate::wrapper::ensure_asan_clang_wrapper;
 use anyhow::{bail, Context, Result};
 use std::fs;
@@ -367,11 +363,7 @@ fn try_load_valid_cached(
     if !manifest.std_store.as_deref().is_some_and(Path::exists) {
         return None;
     }
-    if !manifest
-        .blood_cc
-        .as_deref()
-        .is_none_or(is_executable_file)
-    {
+    if !manifest.blood_cc.as_deref().is_none_or(is_executable_file) {
         return None;
     }
     Some(manifest)

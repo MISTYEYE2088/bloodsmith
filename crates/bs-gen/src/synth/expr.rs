@@ -2,9 +2,7 @@
 
 use crate::synth::config::SynthConfig;
 use crate::synth::env::{BindingState, Env, Interval};
-use crate::synth::type_graph::{
-    hash_value_expr, int_lit, safe_cast_int, subst_ty, TypeGraph,
-};
+use crate::synth::type_graph::{hash_value_expr, int_lit, safe_cast_int, subst_ty, TypeGraph};
 use bs_ast::{
     BinOp, Block, CallArg, EnumId, Expr, Literal, MatchArm, ParamMode, Pattern, Place, PrimTy,
     SafeOp, Stmt, Ty, UnOp, ALL_INT_TYS,
@@ -213,7 +211,8 @@ impl<'a> ExprSynth<'a> {
             })
             .collect();
         if !matching_refined.is_empty() && self.rng.gen_bool(0.45) {
-            let (name, iv) = matching_refined[self.rng.gen_range(0..matching_refined.len())].clone();
+            let (name, iv) =
+                matching_refined[self.rng.gen_range(0..matching_refined.len())].clone();
             let coerced = env.fresh_var("_rc");
             return TypedExpr {
                 expr: Expr::BlockExpr(Box::new(Block::with_tail(
@@ -641,12 +640,8 @@ impl<'a> ExprSynth<'a> {
             Expr::Place(Place::var(ivar.clone()))
         } else if self.rng.gen_bool(0.55) {
             // Bounded raw index expression guaranteed in `0..len`
-            let idx_te = self.gen_bounded_int_expr(
-                env,
-                PrimTy::U64,
-                Interval::new(0, (len - 1) as i128),
-                1,
-            );
+            let idx_te =
+                self.gen_bounded_int_expr(env, PrimTy::U64, Interval::new(0, (len - 1) as i128), 1);
             idx_te.expr
         } else {
             // Fallback: `bs_safe_idx(expr, len)`
@@ -899,12 +894,8 @@ impl<'a> ExprSynth<'a> {
                     let b = format!("_ce{vi}_{fi}");
                     bindings.push((f.name.clone(), b.clone()));
                     let mut tmp = vi * 10 + fi;
-                    let h = hash_value_expr(
-                        Expr::Place(Place::var(b)),
-                        &f.ty,
-                        &self.tg.tt,
-                        &mut tmp,
-                    );
+                    let h =
+                        hash_value_expr(Expr::Place(Place::var(b)), &f.ty, &self.tg.tt, &mut tmp);
                     acc = Expr::HashMix(Box::new(acc), Box::new(h));
                 }
                 acc
@@ -1060,7 +1051,10 @@ impl<'a> ExprSynth<'a> {
             }
             _ => {
                 let inner = self.gen_float_expr(env, p, depth - 1);
-                TypedExpr::plain(Expr::Unary(UnOp::FloatNeg, Box::new(inner.expr)), Ty::Prim(p))
+                TypedExpr::plain(
+                    Expr::Unary(UnOp::FloatNeg, Box::new(inner.expr)),
+                    Ty::Prim(p),
+                )
             }
         }
     }
@@ -1261,7 +1255,10 @@ impl<'a> ExprSynth<'a> {
     fn gen_array_expr(&mut self, env: &mut Env, inner: &Ty, len: usize, depth: usize) -> TypedExpr {
         let mut elems = Vec::with_capacity(len);
         for _ in 0..len {
-            elems.push(self.gen_expr(env, inner, None, depth.saturating_sub(1)).expr);
+            elems.push(
+                self.gen_expr(env, inner, None, depth.saturating_sub(1))
+                    .expr,
+            );
         }
         TypedExpr {
             expr: Expr::ArrayLit(elems),
@@ -1297,7 +1294,10 @@ impl<'a> ExprSynth<'a> {
     fn gen_vec_expr(&mut self, env: &mut Env, inner: &Ty, depth: usize) -> TypedExpr {
         let len = self.rng.gen_range(2..=4);
         let elems = (0..len)
-            .map(|_| self.gen_expr(env, inner, None, depth.saturating_sub(1)).expr)
+            .map(|_| {
+                self.gen_expr(env, inner, None, depth.saturating_sub(1))
+                    .expr
+            })
             .collect();
         TypedExpr {
             expr: Expr::VecLit {
@@ -1532,7 +1532,9 @@ impl<'a> ExprSynth<'a> {
     }
 
     fn sample_float_lit(&mut self, p: PrimTy) -> Literal {
-        let vals = ["-12.5", "-3.25", "-0.5", "0.0", "0.25", "1.5", "7.75", "42.5"];
+        let vals = [
+            "-12.5", "-3.25", "-0.5", "0.0", "0.25", "1.5", "7.75", "42.5",
+        ];
         let s = vals[self.rng.gen_range(0..vals.len())].to_string();
         if p == PrimTy::F32 {
             Literal::F32(s)

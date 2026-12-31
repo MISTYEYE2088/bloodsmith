@@ -74,7 +74,12 @@ impl Default for ToolchainArgs {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CliCampaign {
-    #[value(name = "synth-full", alias = "full", alias = "ortho-ast", alias = "csmith")]
+    #[value(
+        name = "synth-full",
+        alias = "full",
+        alias = "ortho-ast",
+        alias = "csmith"
+    )]
     SynthFull,
     #[value(name = "synth-prover", alias = "prover")]
     SynthProver,
@@ -933,8 +938,8 @@ mod tests {
         }
 
         // Verify defaults for hunt-corpus.
-        let cli_hc_def = Cli::try_parse_from(["bloodsmith", "hunt-corpus"])
-            .expect("parse hunt-corpus defaults");
+        let cli_hc_def =
+            Cli::try_parse_from(["bloodsmith", "hunt-corpus"]).expect("parse hunt-corpus defaults");
         match cli_hc_def.command {
             Command::HuntCorpus(args) => {
                 assert!(args.corpus_dir.is_empty());

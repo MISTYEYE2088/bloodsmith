@@ -112,10 +112,7 @@ fn xform_toggle_inline(prog: &mut Program) -> bool {
         if block_calls_fn(&f.body, &f.name) {
             continue;
         }
-        let has_closure_param = f
-            .params
-            .iter()
-            .any(|p| matches!(p.ty, Ty::ClosureTy(_, _)));
+        let has_closure_param = f.params.iter().any(|p| matches!(p.ty, Ty::ClosureTy(_, _)));
         if has_closure_param && !f.attrs.inline {
             // Only enable `@inline` on closure-taking fns if the closure param is called <= 1 time!
             let closure_names: Vec<&str> = f
@@ -150,8 +147,10 @@ fn xform_generic_id_wrap(prog: &mut Program) -> bool {
         }
         for st in &mut f.body.stmts {
             if let Stmt::Let { ty, init, .. } = st {
-                if !matches!(ty, Ty::Inferred | Ty::View(_) | Ty::Slice(_) | Ty::TypeParam(_))
-                    && !ty.contains_view(&tt)
+                if !matches!(
+                    ty,
+                    Ty::Inferred | Ty::View(_) | Ty::Slice(_) | Ty::TypeParam(_)
+                ) && !ty.contains_view(&tt)
                     && is_safe_rvalue_for_move(init)
                 {
                     let inner = init.clone();
@@ -232,53 +231,50 @@ fn xform_dead_branch_read(prog: &mut Program) -> bool {
 
         for st in f.body.stmts.drain(..) {
             let probe_info = match &st {
-                Stmt::Let { name, ty, .. } if injected_in_fn < 3 => {
-                    match ty {
-                        Ty::Prim(PrimTy::Str) => Some((
-                            name.clone(),
-                            Expr::MethodCall {
-                                receiver: Box::new(Expr::Place(Place::var(name))),
-                                method: "len".into(),
-                                args: vec![],
-                                try_q: false,
-                            },
-                        )),
-                        Ty::Prim(p) if p.is_int() => Some((
-                            name.clone(),
-                            if *p == PrimTy::U64 {
-                                Expr::Place(Place::var(name))
-                            } else {
-                                Expr::Cast {
-                                    expr: Box::new(Expr::Place(Place::var(name))),
-                                    target: PrimTy::U64,
-                                }
-                            },
-                        )),
-                        Ty::Vec(_) => Some((
-                            name.clone(),
-                            Expr::MethodCall {
-                                receiver: Box::new(Expr::Place(Place::var(name))),
-                                method: "len".into(),
-                                args: vec![],
-                                try_q: false,
-                            },
-                        )),
-                        Ty::View(inner) if matches!(**inner, Ty::Prim(PrimTy::Str)) => Some((
-                            name.clone(),
-                            Expr::MethodCall {
-                                receiver: Box::new(Expr::Place(Place::var(name))),
-                                method: "len".into(),
-                                args: vec![],
-                                try_q: false,
-                            },
-                        )),
-                        _ if ty.is_copy(&tt) && matches!(ty, Ty::Refined(_)) => Some((
-                            name.clone(),
-                            Expr::Lit(Literal::U64(1)),
-                        )),
-                        _ => None,
+                Stmt::Let { name, ty, .. } if injected_in_fn < 3 => match ty {
+                    Ty::Prim(PrimTy::Str) => Some((
+                        name.clone(),
+                        Expr::MethodCall {
+                            receiver: Box::new(Expr::Place(Place::var(name))),
+                            method: "len".into(),
+                            args: vec![],
+                            try_q: false,
+                        },
+                    )),
+                    Ty::Prim(p) if p.is_int() => Some((
+                        name.clone(),
+                        if *p == PrimTy::U64 {
+                            Expr::Place(Place::var(name))
+                        } else {
+                            Expr::Cast {
+                                expr: Box::new(Expr::Place(Place::var(name))),
+                                target: PrimTy::U64,
+                            }
+                        },
+                    )),
+                    Ty::Vec(_) => Some((
+                        name.clone(),
+                        Expr::MethodCall {
+                            receiver: Box::new(Expr::Place(Place::var(name))),
+                            method: "len".into(),
+                            args: vec![],
+                            try_q: false,
+                        },
+                    )),
+                    Ty::View(inner) if matches!(**inner, Ty::Prim(PrimTy::Str)) => Some((
+                        name.clone(),
+                        Expr::MethodCall {
+                            receiver: Box::new(Expr::Place(Place::var(name))),
+                            method: "len".into(),
+                            args: vec![],
+                            try_q: false,
+                        },
+                    )),
+                    _ if ty.is_copy(&tt) && matches!(ty, Ty::Refined(_)) => {
+                        Some((name.clone(), Expr::Lit(Literal::U64(1))))
                     }
-                }
+                    _ => None,
+                },
                 _ => None,
             };
 
@@ -576,9 +572,10 @@ fn expr_calls_fn(e: &Expr, target: &str) -> bool {
         | Expr::GenericEnumLit { fields, .. } => {
             fields.iter().any(|(_, v)| expr_calls_fn(v, target))
         }
-        Expr::TupleLit(xs) | Expr::ArrayLit(xs) | Expr::VecLit { elems: xs, .. } | Expr::All(xs) => {
-            xs.iter().any(|x| expr_calls_fn(x, target))
-        }
+        Expr::TupleLit(xs)
+        | Expr::ArrayLit(xs)
+        | Expr::VecLit { elems: xs, .. }
+        | Expr::All(xs) => xs.iter().any(|x| expr_calls_fn(x, target)),
         Expr::IfExpr {
             cond,
             then_expr,
@@ -603,9 +600,11 @@ fn expr_calls_fn(e: &Expr, target: &str) -> bool {
         Expr::StrSliceView { base, lo, hi } => {
             expr_calls_fn(base, target) || expr_calls_fn(lo, target) || expr_calls_fn(hi, target)
         }
-        Expr::Lit(_) | Expr::Place(_) | Expr::OptionNone(_) | Expr::ConstRef(_) | Expr::MovePlace(_) => {
-            false
-        }
+        Expr::Lit(_)
+        | Expr::Place(_)
+        | Expr::OptionNone(_)
+        | Expr::ConstRef(_)
+        | Expr::MovePlace(_) => false,
     }
 }
 
@@ -722,11 +721,13 @@ fn count_builtin_calls_expr(e: &Expr, path_name: &str) -> usize {
         | Expr::ScopeExpr { body: b, .. }
         | Expr::ProvideExpr { body: b, .. }
         | Expr::Closure { body: b, .. } => count_builtin_calls(b, path_name),
-        Expr::TupleLit(xs) | Expr::ArrayLit(xs) | Expr::VecLit { elems: xs, .. } | Expr::All(xs) => {
-            xs.iter()
-                .map(|x| count_builtin_calls_expr(x, path_name))
-                .sum()
-        }
+        Expr::TupleLit(xs)
+        | Expr::ArrayLit(xs)
+        | Expr::VecLit { elems: xs, .. }
+        | Expr::All(xs) => xs
+            .iter()
+            .map(|x| count_builtin_calls_expr(x, path_name))
+            .sum(),
         Expr::IfExpr {
             cond,
             then_expr,
@@ -782,7 +783,8 @@ pub fn load_corpus_seeds(dirs: &[PathBuf], max_files: usize) -> Vec<CorpusSeed> 
             continue;
         }
         // Must declare a namespace and not require external C FFI / platform-only extern services.
-        if !src.contains("namespace ") || src.contains("extern service") || src.contains("@foreign") {
+        if !src.contains("namespace ") || src.contains("extern service") || src.contains("@foreign")
+        {
             continue;
         }
         let label = p
@@ -852,7 +854,9 @@ pub fn mutate_corpus_source(src: &str) -> Vec<(String, String)> {
         let trimmed = line.trim();
         let is_top_fn = !line.starts_with(' ')
             && !line.starts_with('\t')
-            && (trimmed.starts_with("fn ") || trimmed.starts_with("pub fn ") || trimmed.starts_with("priv fn "))
+            && (trimmed.starts_with("fn ")
+                || trimmed.starts_with("pub fn ")
+                || trimmed.starts_with("priv fn "))
             && trimmed.ends_with('{')
             && !trimmed.contains("const ");
         if is_top_fn && c2_hits < 6 {
@@ -875,7 +879,9 @@ pub fn mutate_corpus_source(src: &str) -> Vec<(String, String)> {
         let prev = if idx > 0 { lines[idx - 1].trim() } else { "" };
         let is_plain_fn = !line.starts_with(' ')
             && !line.starts_with('\t')
-            && (trimmed.starts_with("pub fn ") || trimmed.starts_with("priv fn ") || trimmed.starts_with("fn "))
+            && (trimmed.starts_with("pub fn ")
+                || trimmed.starts_with("priv fn ")
+                || trimmed.starts_with("fn "))
             && trimmed.ends_with('{')
             && !trimmed.contains("fn main(")
             && trimmed.contains("->")
@@ -914,7 +920,11 @@ mod tests {
             let mutated = apply_ast_transform(&base, xf)
                 .unwrap_or_else(|| panic!("expected transform {} to apply", xf.name()));
             let src = mutated.render_standalone();
-            assert!(src.contains("fn case_0() -> u64"), "broken render for {}", xf.name());
+            assert!(
+                src.contains("fn case_0() -> u64"),
+                "broken render for {}",
+                xf.name()
+            );
         }
         let split = build_two_package_split(&base);
         assert!(split.lib_source.contains("namespace bslib"));

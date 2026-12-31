@@ -159,7 +159,20 @@ const COMPARE_OPS: &[&str] = &["==", "!=", "<", "<=", ">", ">="];
 const LOGICAL_OPS: &[&str] = &["&&", "||"];
 
 const EDGE_NUMBERS: &[u64] = &[
-    0, 1, 2, 7, 15, 31, 63, 64, 127, 128, 255, 32767, 65535, 2_147_483_647,
+    0,
+    1,
+    2,
+    7,
+    15,
+    31,
+    63,
+    64,
+    127,
+    128,
+    255,
+    32767,
+    65535,
+    2_147_483_647,
 ];
 
 const INT_SUFFIXES: &[(&str, u64)] = &[
@@ -346,7 +359,12 @@ fn op_splice_same_kind_expr(
             if let Some(ok) = accept_valid_mutation(source, bare) {
                 return Some(ok);
             }
-            let wrapped = replace_span(source, span.start_byte, span.end_byte, &format!("({donor})"));
+            let wrapped = replace_span(
+                source,
+                span.start_byte,
+                span.end_byte,
+                &format!("({donor})"),
+            );
             if let Some(ok) = accept_valid_mutation(source, wrapped) {
                 return Some(ok);
             }
@@ -677,9 +695,9 @@ fn op_swap_if_branches(parsed: &ParsedBlood, rng: &mut ChaCha8Rng) -> Option<Str
 
         let else_node = node.child_by_field_name("else").or_else(|| {
             let mut cursor = node.walk();
-            let found = node
-                .named_children(&mut cursor)
-                .find(|child| child.kind() == "if_expr" && child.start_byte() >= then_blk.end_byte());
+            let found = node.named_children(&mut cursor).find(|child| {
+                child.kind() == "if_expr" && child.start_byte() >= then_blk.end_byte()
+            });
             found
         });
         let Some(else_node) = else_node else {
@@ -767,17 +785,15 @@ fn op_mutate_block_stmts(parsed: &ParsedBlood, rng: &mut ChaCha8Rng) -> Option<S
                     idxs.sort_by_key(|&i| stmts[i].is_decl);
                     for i in idxs.into_iter().take(4) {
                         let text = &source[stmts[i].start..stmts[i].end];
-                        let candidate =
-                            insert_statement_at(source, stmts[i].end, text);
+                        let candidate = insert_statement_at(source, stmts[i].end, text);
                         if let Some(ok) = accept_valid_mutation(source, candidate) {
                             return Some(ok);
                         }
                     }
                 }
                 1 => {
-                    let mut non_decls: Vec<usize> = (0..stmts.len())
-                        .filter(|&i| !stmts[i].is_decl)
-                        .collect();
+                    let mut non_decls: Vec<usize> =
+                        (0..stmts.len()).filter(|&i| !stmts[i].is_decl).collect();
                     shuffle(&mut non_decls, rng);
                     for i in non_decls.into_iter().take(4) {
                         let candidate = replace_span(source, stmts[i].start, stmts[i].end, "");
@@ -872,9 +888,8 @@ fn op_mutate_match_arms(parsed: &ParsedBlood, rng: &mut ChaCha8Rng) -> Option<St
         for mode in modes {
             match mode {
                 0 => {
-                    let mut non_wild: Vec<usize> = (0..arms.len())
-                        .filter(|&i| !arms[i].is_wildcard)
-                        .collect();
+                    let mut non_wild: Vec<usize> =
+                        (0..arms.len()).filter(|&i| !arms[i].is_wildcard).collect();
                     if non_wild.len() < 2 {
                         continue;
                     }
@@ -904,16 +919,16 @@ fn op_mutate_match_arms(parsed: &ParsedBlood, rng: &mut ChaCha8Rng) -> Option<St
                         let pat = &source[ps..pe];
                         let val = &source[vs..ve];
                         let guarded = format!("{pat} if false => {val},\n    ");
-                        let candidate = replace_span(source, arms[i].start, arms[i].start, &guarded);
+                        let candidate =
+                            replace_span(source, arms[i].start, arms[i].start, &guarded);
                         if let Some(ok) = accept_valid_mutation(source, candidate) {
                             return Some(ok);
                         }
                     }
                 }
                 2 => {
-                    let mut non_wild: Vec<usize> = (0..arms.len())
-                        .filter(|&i| !arms[i].is_wildcard)
-                        .collect();
+                    let mut non_wild: Vec<usize> =
+                        (0..arms.len()).filter(|&i| !arms[i].is_wildcard).collect();
                     shuffle(&mut non_wild, rng);
                     for i in non_wild.into_iter().take(4) {
                         let candidate =
@@ -1077,7 +1092,9 @@ fn op_mutate_qualifiers(parsed: &ParsedBlood, rng: &mut ChaCha8Rng) -> Option<St
             "let_statement" => {
                 // Attempt toggling `mut` on `let_statement`; grammar validation filters cleanly.
                 if let Some(pat) = node.child_by_field_name("pattern") {
-                    let prefix = source.get(node.start_byte()..pat.start_byte()).unwrap_or("");
+                    let prefix = source
+                        .get(node.start_byte()..pat.start_byte())
+                        .unwrap_or("");
                     if let Some(rel) = prefix.find("mut ") {
                         let abs = node.start_byte() + rel;
                         edits.push(QualEdit {
@@ -1168,9 +1185,9 @@ fn op_inject_early_exit(parsed: &ParsedBlood, rng: &mut ChaCha8Rng) -> Option<St
                 }
             }
             "block" => {
-                let parent_is_loop = node.parent().is_some_and(|p| {
-                    matches!(p.kind(), "while_expr" | "for_expr" | "loop_expr")
-                });
+                let parent_is_loop = node
+                    .parent()
+                    .is_some_and(|p| matches!(p.kind(), "while_expr" | "for_expr" | "loop_expr"));
                 if !parent_is_loop {
                     if let Some(offset) = block_insert_offset(node, rng) {
                         targets.push(TargetBlock {

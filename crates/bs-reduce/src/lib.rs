@@ -95,7 +95,14 @@ pub fn reduce_case(
         });
     }
 
-    reduce_legacy_unit(runner, unit, modes, target_kind, target_sig, max_oracle_calls)
+    reduce_legacy_unit(
+        runner,
+        unit,
+        modes,
+        target_kind,
+        target_sig,
+        max_oracle_calls,
+    )
 }
 
 fn reduce_legacy_unit(
@@ -585,9 +592,9 @@ mod tests {
                         init: Expr::IfExpr {
                             cond: Box::new(Expr::Lit(Literal::Bool(true))),
                             then_expr: Box::new(Expr::Coalesce {
-                                lhs: Box::new(Expr::OptionSome(Box::new(Expr::Lit(
-                                    Literal::U64(42),
-                                )))),
+                                lhs: Box::new(Expr::OptionSome(Box::new(Expr::Lit(Literal::U64(
+                                    42,
+                                ))))),
                                 rhs: Box::new(Expr::Lit(Literal::U64(7))),
                             }),
                             else_expr: Box::new(Expr::Lit(Literal::U64(9))),
@@ -671,10 +678,22 @@ mod tests {
         assert_eq!(prog.types.enums[0].id, 0);
 
         // Pass 5 & 6: nested If/While/Provide/Match flattened to straight-line statements!
-        assert!(!body_src.contains("while "), "while should be flattened:\n{body_src}");
-        assert!(!body_src.contains("provide {"), "provide should be flattened:\n{body_src}");
-        assert!(!body_src.contains("match "), "match should be flattened:\n{body_src}");
-        assert!(!body_src.contains("if true"), "if should be flattened:\n{body_src}");
+        assert!(
+            !body_src.contains("while "),
+            "while should be flattened:\n{body_src}"
+        );
+        assert!(
+            !body_src.contains("provide {"),
+            "provide should be flattened:\n{body_src}"
+        );
+        assert!(
+            !body_src.contains("match "),
+            "match should be flattened:\n{body_src}"
+        );
+        assert!(
+            !body_src.contains("if true"),
+            "if should be flattened:\n{body_src}"
+        );
 
         // Pass 7: expression simplifications + Let primitive zeroing + tail zeroing!
         assert!(
@@ -892,10 +911,22 @@ mod tests {
         .unwrap();
 
         let body_src = out.program.as_ref().unwrap().render_for_slot(0);
-        assert!(!body_src.contains("for idx in"), "ForRange should flatten:\n{body_src}");
-        assert!(!body_src.contains("defer {"), "Defer should flatten:\n{body_src}");
-        assert!(!body_src.contains("errdefer {"), "ErrDefer should flatten:\n{body_src}");
-        assert!(!body_src.contains("scope("), "Scope should flatten:\n{body_src}");
+        assert!(
+            !body_src.contains("for idx in"),
+            "ForRange should flatten:\n{body_src}"
+        );
+        assert!(
+            !body_src.contains("defer {"),
+            "Defer should flatten:\n{body_src}"
+        );
+        assert!(
+            !body_src.contains("errdefer {"),
+            "ErrDefer should flatten:\n{body_src}"
+        );
+        assert!(
+            !body_src.contains("scope("),
+            "Scope should flatten:\n{body_src}"
+        );
         assert!(
             body_src.contains("let idx = 3u64") && body_src.contains("let keep_idx: u64 = idx"),
             "ForRange var should bind to start:\n{body_src}"
@@ -967,7 +998,10 @@ mod tests {
                                 catch_arms: vec![MatchArm {
                                     pat: Pattern::Wild,
                                     guard: None,
-                                    body: Block::with_tail(vec![], Expr::Lit(Literal::F64("0.0".into()))),
+                                    body: Block::with_tail(
+                                        vec![],
+                                        Expr::Lit(Literal::F64("0.0".into())),
+                                    ),
                                 }],
                             },
                         )],
@@ -1009,9 +1043,18 @@ mod tests {
         assert!(p.functions[0].requires.is_none());
         assert!(p.functions[0].ensures.is_none());
         // TryCatch -> BlockExpr -> SafeFloat -> 3.5f64!
-        assert!(!body_src.contains("try {"), "TryCatch should unwrap:\n{body_src}");
-        assert!(!body_src.contains("bs_safe_fadd_f64"), "SafeFloat should simplify:\n{body_src}");
-        assert!(body_src.contains("x: 3.5f64"), "inner float should remain:\n{body_src}");
+        assert!(
+            !body_src.contains("try {"),
+            "TryCatch should unwrap:\n{body_src}"
+        );
+        assert!(
+            !body_src.contains("bs_safe_fadd_f64"),
+            "SafeFloat should simplify:\n{body_src}"
+        );
+        assert!(
+            body_src.contains("x: 3.5f64"),
+            "inner float should remain:\n{body_src}"
+        );
     }
 
     #[test]

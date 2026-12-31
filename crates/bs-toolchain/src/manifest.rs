@@ -58,7 +58,10 @@ pub(crate) fn probe_blood_version_with_timeout(
     timeout: Duration,
 ) -> Result<String> {
     if !compiler.exists() {
-        bail!("blood compiler binary does not exist: {}", compiler.display());
+        bail!(
+            "blood compiler binary does not exist: {}",
+            compiler.display()
+        );
     }
     if !is_executable_file(compiler) {
         bail!(
@@ -153,14 +156,10 @@ pub fn load_manifest(path: &Path) -> Result<ToolchainManifest> {
             );
         }
 
-        let blood_version = probe_blood_version(&compiler_bin, Some(&std_store)).with_context(
-            || {
-                format!(
-                    "failed to probe legacy blood binary in {}",
-                    path.display()
-                )
-            },
-        )?;
+        let blood_version =
+            probe_blood_version(&compiler_bin, Some(&std_store)).with_context(|| {
+                format!("failed to probe legacy blood binary in {}", path.display())
+            })?;
 
         let built_unix_sec = fs::metadata(&compiler_bin)
             .ok()

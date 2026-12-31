@@ -114,18 +114,37 @@ impl OracleMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Outcome {
-    Value { value: String },
-    Trap { trap: String },
-    SafetyViolation { signal: String, detail: String },
-    Failed { detail: String },
+    Value {
+        value: String,
+    },
+    Trap {
+        trap: String,
+    },
+    SafetyViolation {
+        signal: String,
+        detail: String,
+    },
+    Failed {
+        detail: String,
+    },
     Timeout,
-    Crash { detail: String },
-    Gap { detail: String },
-    Refused { reason: String },
+    Crash {
+        detail: String,
+    },
+    Gap {
+        detail: String,
+    },
+    Refused {
+        reason: String,
+    },
     /// LLVM IR shards emitted and verified cleanly by `opt -passes=verify`.
-    IrVerified { shards: usize },
+    IrVerified {
+        shards: usize,
+    },
     /// Emitted LLVM IR failed `opt -passes=verify` validation!
-    InvalidIr { detail: String },
+    InvalidIr {
+        detail: String,
+    },
     Missing,
 }
 
@@ -169,7 +188,10 @@ impl Outcome {
     }
 
     pub fn is_verdict(&self) -> bool {
-        matches!(self, Self::Value { .. } | Self::Trap { .. } | Self::Failed { .. })
+        matches!(
+            self,
+            Self::Value { .. } | Self::Trap { .. } | Self::Failed { .. }
+        )
     }
 }
 
@@ -501,7 +523,9 @@ impl Runner {
         }
         let cov_tmp = self.make_temp_dir().context("cov check temp dir")?;
         let cov_path = cov_tmp.path().join("cov.bin");
-        let cov_runner = self.with_cov_output(cov_path.clone()).expect("has_coverage checked");
+        let cov_runner = self
+            .with_cov_output(cov_path.clone())
+            .expect("has_coverage checked");
         let res = cov_runner.run_check(workdir, db, all_errors, wall_sec)?;
         let snap = bs_cov::CoverageSnapshot::read_file(&cov_path).ok();
         Ok((res, snap))
@@ -520,17 +544,31 @@ impl Runner {
         }
         let cov_tmp = self.make_temp_dir().context("cov mode temp dir")?;
         let cov_path = cov_tmp.path().join("cov.bin");
-        let cov_runner = self.with_cov_output(cov_path.clone()).expect("has_coverage checked");
+        let cov_runner = self
+            .with_cov_output(cov_path.clone())
+            .expect("has_coverage checked");
         let res = cov_runner.run_mode(workdir, db, mode, slot_count)?;
         let snap = bs_cov::CoverageSnapshot::read_file(&cov_path).ok();
         Ok((res, snap))
     }
 
-    fn base_cmd(&self, workdir: &Path, db: &Path, extra_env: &[(&str, &str)], all_errors: bool) -> Command {
+    fn base_cmd(
+        &self,
+        workdir: &Path,
+        db: &Path,
+        extra_env: &[(&str, &str)],
+        all_errors: bool,
+    ) -> Command {
         self.base_cmd_opts(workdir, db, extra_env, all_errors, true)
     }
 
-    pub fn run_check(&self, workdir: &Path, db: &Path, all_errors: bool, wall_sec: u64) -> Result<CheckResult> {
+    pub fn run_check(
+        &self,
+        workdir: &Path,
+        db: &Path,
+        all_errors: bool,
+        wall_sec: u64,
+    ) -> Result<CheckResult> {
         let mut cmd = self.base_cmd(workdir, db, &[], all_errors);
         cmd.arg("check");
         let out = run_with_timeout(cmd, Duration::from_secs(wall_sec.max(5)))?;
@@ -634,7 +672,10 @@ impl Runner {
             OracleMode::AsanDev | OracleMode::AsanRel => {
                 extra_env.push(("BLOOD_RT_SCRUB", "1"));
                 extra_env.push(("BLOOD_RT_NOCACHE", "1"));
-                extra_env.push(("ASAN_OPTIONS", "detect_leaks=0:abort_on_error=1:halt_on_error=1"));
+                extra_env.push((
+                    "ASAN_OPTIONS",
+                    "detect_leaks=0:abort_on_error=1:halt_on_error=1",
+                ));
             }
             OracleMode::Guard | OracleMode::GuardUnderflow => {
                 extra_env.push(("BLOOD_RT_SCRUB", "1"));
@@ -721,7 +762,9 @@ impl Runner {
                     detail: format!("{}\n{}", out.stderr, out.stdout),
                 }
             } else {
-                Outcome::Crash { detail: err.clone() }
+                Outcome::Crash {
+                    detail: err.clone(),
+                }
             };
             return Ok(ModeRun {
                 mode,
@@ -917,7 +960,11 @@ impl Runner {
                 || looks_like_memory_safety_crash(&out.stderr, &out.stdout)
             {
                 Outcome::Crash {
-                    detail: format!("emit-ir failed (exit={:?}): {}", out.exit_code, combined.trim()),
+                    detail: format!(
+                        "emit-ir failed (exit={:?}): {}",
+                        out.exit_code,
+                        combined.trim()
+                    ),
                 }
             } else if mode == OracleMode::Wasm32
                 && (combined.contains("unsupported on wasm")
@@ -929,7 +976,11 @@ impl Runner {
                 }
             } else {
                 Outcome::Crash {
-                    detail: format!("emit-ir error (exit={:?}): {}", out.exit_code, combined.trim()),
+                    detail: format!(
+                        "emit-ir error (exit={:?}): {}",
+                        out.exit_code,
+                        combined.trim()
+                    ),
                 }
             };
             return Ok(ModeRun {
@@ -1002,7 +1053,9 @@ impl Runner {
             if vout.exit_code != Some(0) {
                 let detail = format!(
                     "opt -passes=verify failed on {}: {}",
-                    ll.file_name().and_then(|s| s.to_str()).unwrap_or("shard.ll"),
+                    ll.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("shard.ll"),
                     vout.stderr.trim()
                 );
                 return Ok(ModeRun {
@@ -1010,7 +1063,12 @@ impl Runner {
                     exit_code: vout.exit_code,
                     timed_out: vout.timed_out,
                     parse_error: None,
-                    outcomes: vec![Outcome::InvalidIr { detail: detail.clone() }; slot_count],
+                    outcomes: vec![
+                        Outcome::InvalidIr {
+                            detail: detail.clone()
+                        };
+                        slot_count
+                    ],
                     raw_details: vec![detail; slot_count],
                     stderr: vout.stderr,
                 });
@@ -1022,7 +1080,12 @@ impl Runner {
             exit_code: Some(0),
             timed_out: false,
             parse_error: None,
-            outcomes: vec![Outcome::IrVerified { shards: ll_files.len() }; slot_count],
+            outcomes: vec![
+                Outcome::IrVerified {
+                    shards: ll_files.len()
+                };
+                slot_count
+            ],
             raw_details: vec![format!("verified {} .ll shards", ll_files.len()); slot_count],
             stderr: out.stderr,
         })
@@ -1061,7 +1124,12 @@ impl Runner {
                 exit_code: out.exit_code,
                 timed_out: false,
                 parse_error: None,
-                outcomes: vec![Outcome::Crash { detail: detail.clone() }; slot_count],
+                outcomes: vec![
+                    Outcome::Crash {
+                        detail: detail.clone()
+                    };
+                    slot_count
+                ],
                 raw_details: vec![detail; slot_count],
                 stderr: out.stderr,
             });
@@ -1250,8 +1318,23 @@ pub fn analyze_slot(runs: &[ModeRun], slot: usize) -> Option<(FindingKind, Strin
                 // reading freed 0xDD-scrubbed memory or uninitialized/dangling memory!
                 let scrub_diff = matches!(
                     (exec_runs[0].mode, other.mode),
-                    (OracleMode::Vm, OracleMode::ScrubDev | OracleMode::ScrubRel | OracleMode::AsanDev | OracleMode::AsanRel | OracleMode::Guard | OracleMode::GuardUnderflow)
-                        | (OracleMode::ScrubDev | OracleMode::ScrubRel | OracleMode::AsanDev | OracleMode::AsanRel | OracleMode::Guard | OracleMode::GuardUnderflow, OracleMode::Vm)
+                    (
+                        OracleMode::Vm,
+                        OracleMode::ScrubDev
+                            | OracleMode::ScrubRel
+                            | OracleMode::AsanDev
+                            | OracleMode::AsanRel
+                            | OracleMode::Guard
+                            | OracleMode::GuardUnderflow
+                    ) | (
+                        OracleMode::ScrubDev
+                            | OracleMode::ScrubRel
+                            | OracleMode::AsanDev
+                            | OracleMode::AsanRel
+                            | OracleMode::Guard
+                            | OracleMode::GuardUnderflow,
+                        OracleMode::Vm
+                    )
                 ) && matches!(first, Outcome::Value { .. })
                     && matches!(cur, Outcome::Value { .. });
                 let kind = if scrub_diff {
@@ -1277,7 +1360,11 @@ pub fn analyze_slot(runs: &[ModeRun], slot: usize) -> Option<(FindingKind, Strin
         if let Outcome::Failed { detail } = &first_exec.outcomes[slot] {
             return Some((
                 FindingKind::PropertyAssertionFailed,
-                format!("prop_fail:{}:{}", first_exec.mode.name(), first_line(detail)),
+                format!(
+                    "prop_fail:{}:{}",
+                    first_exec.mode.name(),
+                    first_line(detail)
+                ),
             ));
         }
     }
@@ -1389,7 +1476,10 @@ fn normalize_observation(obs: &ObsJson, expected_engine: &str, combined: &str) -
     }
     if obs.engine != expected_engine {
         return Outcome::Gap {
-            detail: format!("engine mismatch: expected {expected_engine}, got {}", obs.engine),
+            detail: format!(
+                "engine mismatch: expected {expected_engine}, got {}",
+                obs.engine
+            ),
         };
     }
     match obs.stop.as_str() {
@@ -1462,7 +1552,15 @@ fn extract_asan_error(text: &str) -> Option<String> {
 }
 
 fn extract_signal_tag(text: &str) -> String {
-    for sig in ["signal 11", "signal 6", "signal 7", "signal 4", "SIGSEGV", "SIGABRT", "SIGBUS"] {
+    for sig in [
+        "signal 11",
+        "signal 6",
+        "signal 7",
+        "signal 4",
+        "SIGSEGV",
+        "SIGABRT",
+        "SIGBUS",
+    ] {
         if text.contains(sig) {
             return sig.replace(' ', "_").to_lowercase();
         }
@@ -1566,11 +1664,19 @@ fn read_proc_rss_kb(pid: u32) -> u64 {
     let mut rss = 0u64;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("VmHWM:") {
-            if let Some(val) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+            if let Some(val) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+            {
                 hwm = val;
             }
         } else if let Some(rest) = line.strip_prefix("VmRSS:") {
-            if let Some(val) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+            if let Some(val) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+            {
                 rss = val;
             }
         }
@@ -1578,47 +1684,111 @@ fn read_proc_rss_kb(pid: u32) -> u64 {
     hwm.max(rss)
 }
 
+const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
+const PIPE_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGKILL: i32 = 9;
+    if let Ok(pgid) = i32::try_from(pid) {
+        if pgid > 0 {
+            // SAFETY: sending SIGKILL to the child's dedicated process group (-pgid) created via
+            // `CommandExt::process_group(0)` terminates the child and all descendants it spawned.
+            unsafe {
+                let _ = kill(-pgid, SIGKILL);
+            }
+        }
+    }
+}
+
+fn spawn_bounded_pipe_reader<R: std::io::Read + Send + 'static>(
+    mut reader: R,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.len() > MAX_CAPTURE_BYTES * 2 {
+                        let excess = buf.len() - MAX_CAPTURE_BYTES;
+                        buf.drain(..excess);
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        if buf.len() > MAX_CAPTURE_BYTES {
+            let excess = buf.len() - MAX_CAPTURE_BYTES;
+            buf.drain(..excess);
+        }
+        let _ = tx.send(buf);
+    });
+    rx
+}
+
 fn run_with_timeout(mut cmd: Command, limit: Duration) -> Result<CmdOut> {
+    cmd.stdin(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
     let mut child = cmd.spawn().context("spawn blood command")?;
     let pid = child.id();
-    let mut out_pipe = child.stdout.take();
-    let mut err_pipe = child.stderr.take();
-
-    let out_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = out_pipe {
-            let _ = std::io::Read::read_to_end(p, &mut buf);
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-    let err_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = err_pipe {
-            let _ = std::io::Read::read_to_end(p, &mut buf);
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
+    let out_rx = child.stdout.take().map(spawn_bounded_pipe_reader);
+    let err_rx = child.stderr.take().map(spawn_bounded_pipe_reader);
 
     let start = Instant::now();
     let mut timed_out = false;
     let mut peak_rss_kb = 0u64;
     let status = loop {
         peak_rss_kb = peak_rss_kb.max(read_proc_rss_kb(pid));
-        if let Some(st) = child.try_wait()? {
-            break Some(st);
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if start.elapsed() >= limit {
+                    timed_out = true;
+                    #[cfg(unix)]
+                    kill_process_group(pid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(err) => {
+                #[cfg(unix)]
+                kill_process_group(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err).context("wait on blood command");
+            }
         }
-        if start.elapsed() >= limit {
-            timed_out = true;
-            let _ = child.kill();
-            let _ = child.wait();
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(15));
     };
 
     let elapsed_ms = start.elapsed().as_millis();
-    let stdout = out_handle.join().unwrap_or_default();
-    let stderr = err_handle.join().unwrap_or_default();
+    let drain_wait = if timed_out {
+        PIPE_JOIN_TIMEOUT
+    } else {
+        Duration::from_secs(2)
+    };
+    let stdout = out_rx
+        .and_then(|rx| rx.recv_timeout(drain_wait).ok())
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    let stderr = err_rx
+        .and_then(|rx| rx.recv_timeout(drain_wait).ok())
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
     Ok(CmdOut {
         exit_code: status.and_then(|s| s.code()),
         timed_out,
@@ -1665,5 +1835,49 @@ mod tests {
             "[check] type_mismatch in fuzz.c12_helper".to_string(),
         ];
         assert_eq!(extract_rejected_slots(&diags, 16), vec![3, 12]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_timeout_kills_descendant_process_group_promptly() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30 & echo started; sleep 30"]);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        let t0 = Instant::now();
+        let out = run_with_timeout(cmd, Duration::from_millis(250)).expect("run_with_timeout");
+        let elapsed = t0.elapsed();
+
+        assert!(out.timed_out, "expected command to time out");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "timed-out command with background descendant holding pipes hung for {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_timeout_caps_large_stdout_memory() {
+        // Emit ~3.5 MiB of output (> MAX_CAPTURE_BYTES = 2 MiB) and verify capture is bounded.
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "head -c 3670016 /dev/zero | tr '\\0' 'A'; echo TAIL_MARKER",
+        ]);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        let out = run_with_timeout(cmd, Duration::from_secs(10)).expect("run_with_timeout");
+        assert!(!out.timed_out);
+        assert_eq!(out.exit_code, Some(0));
+        assert!(
+            out.stdout.len() <= MAX_CAPTURE_BYTES,
+            "stdout len {} exceeded MAX_CAPTURE_BYTES {}",
+            out.stdout.len(),
+            MAX_CAPTURE_BYTES
+        );
+        assert!(
+            out.stdout.contains("TAIL_MARKER"),
+            "bounded capture must retain output tail"
+        );
     }
 }

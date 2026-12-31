@@ -275,7 +275,11 @@ fn aggregate_verify_report(
         .into_iter()
         .map(|(diagnostic, count)| DiagCount { diagnostic, count })
         .collect();
-    top_diagnostics.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.diagnostic.cmp(&b.diagnostic)));
+    top_diagnostics.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| a.diagnostic.cmp(&b.diagnostic))
+    });
     top_diagnostics.truncate(15);
 
     let stats_denom = stats_count.max(1) as f64;
@@ -414,7 +418,10 @@ mod tests {
         assert_eq!(r.distinct_raw_checked_ops, 2);
         assert_eq!(r.max_cfg_depth, 4);
         assert_eq!(r.max_expr_depth, 5);
-        assert_eq!(r.features_covered, vec!["generics", "raw_checked_arith", "refined"]);
+        assert_eq!(
+            r.features_covered,
+            vec!["generics", "raw_checked_arith", "refined"]
+        );
         assert_eq!(r.top_diagnostics.len(), 1);
         assert_eq!(r.top_diagnostics[0].diagnostic, "E0123: borrow conflict");
     }

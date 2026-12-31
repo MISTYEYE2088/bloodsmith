@@ -221,8 +221,7 @@ pub fn load_corpus(
 }
 
 fn collect_blood_files(path: &Path, max_bytes: usize, out: &mut Vec<PathBuf>) -> Result<()> {
-    let meta = fs::metadata(path)
-        .with_context(|| format!("failed to stat {}", path.display()))?;
+    let meta = fs::metadata(path).with_context(|| format!("failed to stat {}", path.display()))?;
 
     if meta.is_file() {
         if is_eligible_blood_file(path, meta.len(), max_bytes) {

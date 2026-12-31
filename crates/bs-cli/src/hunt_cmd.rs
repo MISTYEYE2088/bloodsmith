@@ -115,18 +115,26 @@ pub(crate) fn evaluate_program_with_coverage(
     Ok((check, runs, snaps))
 }
 
-pub(crate) fn load_or_init_cov(out_dir: &Path, resume: bool) -> GlobalCoverage {
+pub(crate) fn load_or_init_cov(out_dir: &Path, resume: bool) -> Result<GlobalCoverage> {
     let cov_path = out_dir.join("coverage_state.bin");
     if resume && cov_path.is_file() {
-        GlobalCoverage::load_binary(&cov_path).unwrap_or_else(|_| GlobalCoverage::new())
+        GlobalCoverage::load_binary(&cov_path).with_context(|| {
+            format!(
+                "failed to load existing coverage checkpoint {} (refusing to overwrite corrupt state)",
+                cov_path.display()
+            )
+        })
     } else {
-        GlobalCoverage::new()
+        Ok(GlobalCoverage::new())
     }
 }
 
 pub(crate) fn save_cov_files(out_dir: &Path, global_cov: &GlobalCoverage) -> Result<()> {
     global_cov.save_binary(&out_dir.join("coverage_state.bin"))?;
-    atomic_write_json(&out_dir.join("coverage_summary.json"), &global_cov.summary())?;
+    atomic_write_json(
+        &out_dir.join("coverage_summary.json"),
+        &global_cov.summary(),
+    )?;
     Ok(())
 }
 
@@ -172,9 +180,11 @@ pub fn run_hunt(
     });
     let mut store = RunStore::open(&out_dir, &compiler, start_seed, resume, config_json)?;
     let runner = Runner::new(runner_cfg);
-    let mut global_cov = runner
-        .has_coverage()
-        .then(|| load_or_init_cov(&out_dir, resume));
+    let mut global_cov = if runner.has_coverage() {
+        Some(load_or_init_cov(&out_dir, resume)?)
+    } else {
+        None
+    };
 
     let seed0 = store.state.next_seed;
     let metrics = run_hunt_wave(
@@ -255,6 +265,7 @@ pub fn run_hunt_wave(
                 .collect::<Result<Vec<_>>>()
         })?;
 
+        let mut chunk_next_seed = store.state.next_seed;
         for res in results {
             total.generated += res.generated;
             total.accepted += res.accepted;
@@ -283,8 +294,8 @@ pub fn run_hunt_wave(
             store.state.total_crashed += res.crashed;
             store.state.total_values += res.values;
             store.state.total_traps += res.traps;
-            if res.max_seed_exclusive > store.state.next_seed {
-                store.state.next_seed = res.max_seed_exclusive;
+            if res.max_seed_exclusive > chunk_next_seed {
+                chunk_next_seed = res.max_seed_exclusive;
             }
             {
                 let cs = store
@@ -302,9 +313,12 @@ pub fn run_hunt_wave(
 
             for cand in res.findings {
                 total.findings_total += 1;
-                if let Some((bug_id, fp)) =
-                    store.register_hit_fingerprint(camp_name, &cand.kind, &cand.sig, &cand.unit.tags)
-                {
+                if let Some((bug_id, fp)) = store.register_hit_fingerprint(
+                    camp_name,
+                    &cand.kind,
+                    &cand.sig,
+                    &cand.unit.tags,
+                ) {
                     total.findings_unique += 1;
                     let orig_src = cand.unit.render_standalone();
                     let orig_lines = orig_src.lines().count();
@@ -327,11 +341,21 @@ pub fn run_hunt_wave(
                                 ),
                                 Err(err) => {
                                     eprintln!("[hunt] reducer error on {bug_id}: {err}");
-                                    (orig_src.clone(), cand.unit.program.clone(), orig_lines, None)
+                                    (
+                                        orig_src.clone(),
+                                        cand.unit.program.clone(),
+                                        orig_lines,
+                                        None,
+                                    )
                                 }
                             }
                         } else {
-                            (orig_src.clone(), cand.unit.program.clone(), orig_lines, None)
+                            (
+                                orig_src.clone(),
+                                cand.unit.program.clone(),
+                                orig_lines,
+                                None,
+                            )
                         };
 
                     let entry = store.drop_blood_finding(
@@ -365,6 +389,10 @@ pub fn run_hunt_wave(
             }
         }
 
+        // Advance `next_seed` watermark only after every finding in this chunk is safely persisted.
+        if chunk_next_seed > store.state.next_seed {
+            store.state.next_seed = chunk_next_seed;
+        }
         let chunk_ms = chunk_start.elapsed().as_millis();
         store.state.elapsed_ms_total += chunk_ms;
         store.append_event(&serde_json::json!({
@@ -804,9 +832,11 @@ pub fn run_hunt_emi(
     });
     let mut store = RunStore::open(&out_dir, &compiler, start_seed, resume, config_json)?;
     let runner = Runner::new(runner_cfg);
-    let mut global_cov = runner
-        .has_coverage()
-        .then(|| load_or_init_cov(&out_dir, resume));
+    let mut global_cov = if runner.has_coverage() {
+        Some(load_or_init_cov(&out_dir, resume)?)
+    } else {
+        None
+    };
 
     let seed0 = store.state.next_seed;
     let metrics = run_emi_wave(
@@ -876,6 +906,7 @@ pub fn run_emi_wave(
                 .collect::<Result<Vec<_>>>()
         })?;
 
+        let mut chunk_next_seed = store.state.next_seed;
         for res in results {
             total.generated += res.generated;
             total.accepted += res.accepted;
@@ -893,8 +924,8 @@ pub fn run_emi_wave(
             store.state.total_crashed += res.crashed;
             store.state.total_values += res.values;
             store.state.total_traps += res.traps;
-            if res.seed + 1 > store.state.next_seed {
-                store.state.next_seed = res.seed + 1;
+            if res.seed + 1 > chunk_next_seed {
+                chunk_next_seed = res.seed + 1;
             }
             {
                 let cs = store.state.per_campaign.entry("emi".into()).or_default();
@@ -964,6 +995,9 @@ pub fn run_emi_wave(
             }
         }
 
+        if chunk_next_seed > store.state.next_seed {
+            store.state.next_seed = chunk_next_seed;
+        }
         let chunk_ms = chunk_start.elapsed().as_millis();
         store.state.elapsed_ms_total += chunk_ms;
         store.append_event(&serde_json::json!({
@@ -1267,7 +1301,9 @@ fn reduce_emi_hit(
         let (var_prog, _) = mutate_emi_variant(cand, mask, vseed);
         let (var_ck, var_runs) = runner.evaluate_program(&var_prog, &[OracleMode::Vm])?;
         match target_kind {
-            FindingKind::MetamorphicCheckFlip => Ok(!var_ck.ok && !var_ck.crashed && !var_ck.timed_out),
+            FindingKind::MetamorphicCheckFlip => {
+                Ok(!var_ck.ok && !var_ck.crashed && !var_ck.timed_out)
+            }
             FindingKind::MetamorphicValueFlip => {
                 if !var_ck.ok {
                     return Ok(false);
@@ -1338,9 +1374,11 @@ pub fn run_hunt_inc(
     });
     let mut store = RunStore::open(&out_dir, &compiler, start_seed, resume, config_json)?;
     let runner = Runner::new(runner_cfg);
-    let mut global_cov = runner
-        .has_coverage()
-        .then(|| load_or_init_cov(&out_dir, resume));
+    let mut global_cov = if runner.has_coverage() {
+        Some(load_or_init_cov(&out_dir, resume)?)
+    } else {
+        None
+    };
 
     let seed0 = store.state.next_seed;
     let metrics = run_inc_wave(
@@ -1409,6 +1447,7 @@ pub fn run_inc_wave(
                 .collect::<Result<Vec<_>>>()
         })?;
 
+        let mut chunk_next_seed = store.state.next_seed;
         for res in results {
             total.generated += res.steps_total;
             total.accepted += res.steps_ok;
@@ -1422,8 +1461,8 @@ pub fn run_inc_wave(
             store.state.total_accepted += res.steps_ok;
             store.state.total_values += res.values;
             store.state.total_traps += res.traps;
-            if res.seed + 1 > store.state.next_seed {
-                store.state.next_seed = res.seed + 1;
+            if res.seed + 1 > chunk_next_seed {
+                chunk_next_seed = res.seed + 1;
             }
             {
                 let cs = store.state.per_campaign.entry("inc".into()).or_default();
@@ -1459,7 +1498,8 @@ pub fn run_inc_wave(
                     hit.step_label.clone(),
                 ];
 
-                if let Some((bug_id, fp)) = store.register_hit_fingerprint("inc", &kind, &sig, &tags)
+                if let Some((bug_id, fp)) =
+                    store.register_hit_fingerprint("inc", &kind, &sig, &tags)
                 {
                     total.findings_unique += 1;
                     let min_scen = if !no_reduce {
@@ -1506,6 +1546,9 @@ pub fn run_inc_wave(
             }
         }
 
+        if chunk_next_seed > store.state.next_seed {
+            store.state.next_seed = chunk_next_seed;
+        }
         let chunk_ms = chunk_start.elapsed().as_millis();
         store.state.elapsed_ms_total += chunk_ms;
         store.append_event(&serde_json::json!({
@@ -1618,8 +1661,16 @@ fn eval_inc_seed(
             } else {
                 runner.run_mode_opts(&cold_pkg, &cold_db, mode, 1, true, true)?
             };
-            let warm_out = warm_run.outcomes.first().cloned().unwrap_or(Outcome::Missing);
-            let cold_out = cold_run.outcomes.first().cloned().unwrap_or(Outcome::Missing);
+            let warm_out = warm_run
+                .outcomes
+                .first()
+                .cloned()
+                .unwrap_or(Outcome::Missing);
+            let cold_out = cold_run
+                .outcomes
+                .first()
+                .cloned()
+                .unwrap_or(Outcome::Missing);
             let warm_detail = warm_run.raw_details.first().cloned().unwrap_or_default();
             let cold_detail = cold_run.raw_details.first().cloned().unwrap_or_default();
 
@@ -1657,8 +1708,10 @@ fn eval_inc_seed(
                 continue;
             }
             let cold_dev_db = cold_tmp.path().join(format!("cold_dev_{di}"));
-            let warm_out = runner.run_dev_binary(&warm_pkg, warm_dev_db, "incws.main", is_x64, false)?;
-            let cold_out = runner.run_dev_binary(&cold_pkg, &cold_dev_db, "incws.main", is_x64, true)?;
+            let warm_out =
+                runner.run_dev_binary(&warm_pkg, warm_dev_db, "incws.main", is_x64, false)?;
+            let cold_out =
+                runner.run_dev_binary(&cold_pkg, &cold_dev_db, "incws.main", is_x64, true)?;
             if is_inc_divergence(&warm_out, &cold_out) {
                 dev_broken[di] = true;
                 let wd = warm_out.summary();
@@ -1834,7 +1887,12 @@ pub fn run_offline_reduce(
 #[allow(clippy::type_complexity)]
 pub(crate) fn load_reducible_input(
     raw: &str,
-) -> Result<(Program, Vec<OracleMode>, Option<FindingKind>, Option<String>)> {
+) -> Result<(
+    Program,
+    Vec<OracleMode>,
+    Option<FindingKind>,
+    Option<String>,
+)> {
     if let Ok(artifact) = serde_json::from_str::<FindingJsonArtifact>(raw) {
         let Some(prog) = artifact.program else {
             bail!(
@@ -1942,7 +2000,8 @@ mod tests {
 
         let s1 = CoverageSnapshot::from_hit_edges(128, &[1, 5, 10]);
         let s2 = CoverageSnapshot::from_hit_edges(128, &[5, 20, 128]);
-        let (new1, rare1, merged1) = observe_cov_snapshots(&mut gcov, &[s1.clone(), s2], &mut metrics);
+        let (new1, rare1, merged1) =
+            observe_cov_snapshots(&mut gcov, &[s1.clone(), s2], &mut metrics);
         assert_eq!(new1, 5);
         assert_eq!(rare1, 6);
         assert_eq!(merged1, vec![1, 5, 10, 20, 128]);

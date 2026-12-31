@@ -37,10 +37,7 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(prog)?);
             } else if stats {
                 let Some(st) = unit.ast_stats() else {
-                    bail!(
-                        "campaign '{}' does not emit AstStats",
-                        camp.name()
-                    );
+                    bail!("campaign '{}' does not emit AstStats", camp.name());
                 };
                 println!("{}", serde_json::to_string_pretty(&st)?);
             } else {

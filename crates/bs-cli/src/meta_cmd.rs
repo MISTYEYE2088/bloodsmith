@@ -75,9 +75,11 @@ pub fn run_hunt_meta(
     });
     let mut store = RunStore::open(&out_dir, &compiler, start_seed, resume, config_json)?;
     let runner = Runner::new(runner_cfg);
-    let mut global_cov = runner
-        .has_coverage()
-        .then(|| load_or_init_cov(&out_dir, resume));
+    let mut global_cov = if runner.has_coverage() {
+        Some(load_or_init_cov(&out_dir, resume)?)
+    } else {
+        None
+    };
 
     let seed0 = store.state.next_seed;
     let metrics = run_meta_wave(
@@ -151,6 +153,7 @@ pub fn run_meta_wave(
                     .collect::<Result<Vec<_>>>()
             })?;
 
+            let mut chunk_next_seed = store.state.next_seed;
             for res in results {
                 total.generated += res.generated;
                 total.accepted += res.accepted;
@@ -168,8 +171,8 @@ pub fn run_meta_wave(
                 store.state.total_crashed += res.crashed;
                 store.state.total_values += res.values;
                 store.state.total_traps += res.traps;
-                if res.seed + 1 > store.state.next_seed {
-                    store.state.next_seed = res.seed + 1;
+                if res.seed + 1 > chunk_next_seed {
+                    chunk_next_seed = res.seed + 1;
                 }
                 {
                     let cs = store.state.per_campaign.entry("meta".into()).or_default();
@@ -203,6 +206,9 @@ pub fn run_meta_wave(
                 }
             }
 
+            if chunk_next_seed > store.state.next_seed {
+                store.state.next_seed = chunk_next_seed;
+            }
             let chunk_ms = chunk_start.elapsed().as_millis();
             store.state.elapsed_ms_total += chunk_ms;
             store.append_event(&serde_json::json!({
@@ -220,11 +226,7 @@ pub fn run_meta_wave(
     // --- Pipeline B: Real-corpus `.blood` CST-validated mutation (`bs-corpus`) ---
     if source.includes_corpus(!corpus_dirs.is_empty()) && !corpus_dirs.is_empty() && max_corpus > 0
     {
-        let valid_dirs: Vec<PathBuf> = corpus_dirs
-            .iter()
-            .filter(|d| d.exists())
-            .cloned()
-            .collect();
+        let valid_dirs: Vec<PathBuf> = corpus_dirs.iter().filter(|d| d.exists()).cloned().collect();
         if !valid_dirs.is_empty() {
             let (corpus, donors) = load_corpus(&valid_dirs, max_corpus, CORPUS_MAX_FILE_BYTES)?;
             if !corpus.is_empty() {
@@ -1117,12 +1119,8 @@ fn eval_corpus_seed(
         let mpkg = mtmp.path().join("pkg");
         let mdb = mtmp.path().join("db");
         Runner::write_package(&mpkg, "bsfuzz", &mut_harnessed)?;
-        let (mck, mck_snap) = runner.run_check_with_coverage(
-            &mpkg,
-            &mdb,
-            false,
-            runner.config().timeout_sec + 15,
-        )?;
+        let (mck, mck_snap) =
+            runner.run_check_with_coverage(&mpkg, &mdb, false, runner.config().timeout_sec + 15)?;
         if let Some(s) = mck_snap {
             res.cov_snapshots.push(s);
         }

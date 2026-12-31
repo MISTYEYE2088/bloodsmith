@@ -288,7 +288,10 @@ impl<'a> StmtSynth<'a> {
                     } else if env.in_overflow_wrap {
                         (AssignOp::AddAssign, Some(Interval::top(prim)))
                     } else {
-                        (AssignOp::BitXorAssign, Some(Interval::raw_bitxor(prim, cur, rhs_iv)))
+                        (
+                            AssignOp::BitXorAssign,
+                            Some(Interval::raw_bitxor(prim, cur, rhs_iv)),
+                        )
                     }
                 } else if env.in_overflow_wrap {
                     (AssignOp::AddAssign, Some(Interval::top(prim)))
@@ -303,7 +306,10 @@ impl<'a> StmtSynth<'a> {
                     } else if env.in_overflow_wrap {
                         (AssignOp::SubAssign, Some(Interval::top(prim)))
                     } else {
-                        (AssignOp::BitOrAssign, Some(Interval::raw_bitor(prim, cur, rhs_iv)))
+                        (
+                            AssignOp::BitOrAssign,
+                            Some(Interval::raw_bitor(prim, cur, rhs_iv)),
+                        )
                     }
                 } else if env.in_overflow_wrap {
                     (AssignOp::SubAssign, Some(Interval::top(prim)))
@@ -368,7 +374,8 @@ impl<'a> StmtSynth<'a> {
             })
             .collect();
 
-        let (cond, then_narrow, else_narrow) = if !splittable.is_empty() && self.rng.gen_bool(0.75) {
+        let (cond, then_narrow, else_narrow) = if !splittable.is_empty() && self.rng.gen_bool(0.75)
+        {
             let (vname, prim, iv) = splittable[self.rng.gen_range(0..splittable.len())].clone();
             // Compute a safe midpoint strictly inside `(iv.lo, iv.hi]` without overflowing `i128`.
             let mid = if iv.lo < -1000 && iv.hi > 1000 {
@@ -591,9 +598,7 @@ impl<'a> StmtSynth<'a> {
                     return None;
                 }
                 match v.ty {
-                    Ty::Enum(eid) if !self.tg.tt.enums[eid].is_error => {
-                        Some((v.name.clone(), eid))
-                    }
+                    Ty::Enum(eid) if !self.tg.tt.enums[eid].is_error => Some((v.name.clone(), eid)),
                     _ => None,
                 }
             })
@@ -771,7 +776,9 @@ impl<'a> StmtSynth<'a> {
                 .enumerate()
                 .find_map(|(fi, f)| f.ty.prim_int().map(|p| (fi, p)));
 
-            if let Some((g_fi, g_prim)) = guardable_field.filter(|_| !guarded_emitted && self.rng.gen_bool(0.70)) {
+            if let Some((g_fi, g_prim)) =
+                guardable_field.filter(|_| !guarded_emitted && self.rng.gen_bool(0.70))
+            {
                 let mut g_env = env.clone();
                 if let Some(prev) = arm_envs.last() {
                     g_env.sync_counters(prev);
@@ -809,7 +816,10 @@ impl<'a> StmtSynth<'a> {
                     Box::new(Expr::Lit(int_lit(g_prim, 0))),
                 );
                 let mut body_stmts = self.gen_stmts(&mut g_env, acc_var, 1, cfg_depth + 1);
-                body_stmts.push(mix_into(acc_var, Expr::Lit(Literal::U64((vi as u64 + 1) * 97))));
+                body_stmts.push(mix_into(
+                    acc_var,
+                    Expr::Lit(Literal::U64((vi as u64 + 1) * 97)),
+                ));
                 if scrut_place.is_some() {
                     g_env.pop_locks(1);
                 }
@@ -860,9 +870,9 @@ impl<'a> StmtSynth<'a> {
             }
             let mut body_stmts = self.gen_stmts(&mut a_env, acc_var, 1, cfg_depth + 1);
             for (bname, bty) in bound_pairs {
-                let h = self
-                    .expr_synth()
-                    .hash_expr(Expr::Place(Place::var(bname)), &bty, &mut a_env);
+                let h =
+                    self.expr_synth()
+                        .hash_expr(Expr::Place(Place::var(bname)), &bty, &mut a_env);
                 body_stmts.push(mix_into(acc_var, h));
             }
             if scrut_place.is_some() {
@@ -919,9 +929,11 @@ impl<'a> StmtSynth<'a> {
             None,
         );
         let mut s_stmts = self.gen_stmts(&mut s_env, acc_var, 1, cfg_depth + 1);
-        let h = self
-            .expr_synth()
-            .hash_expr(Expr::Place(Place::var(bind.clone())), inner_ty, &mut s_env);
+        let h = self.expr_synth().hash_expr(
+            Expr::Place(Place::var(bind.clone())),
+            inner_ty,
+            &mut s_env,
+        );
         s_stmts.push(mix_into(acc_var, h));
         if scrut_place.is_some() {
             s_env.pop_locks(1);
@@ -983,23 +995,28 @@ impl<'a> StmtSynth<'a> {
                 })
                 .collect();
 
-            let (st_name, str_field, int_field, int_prim) = if !existing.is_empty()
-                && self.rng.gen_bool(0.50)
-            {
-                existing[self.rng.gen_range(0..existing.len())].clone()
-            } else {
-                let (sid, sf, intf, ip) =
-                    candidates[self.rng.gen_range(0..candidates.len())].clone();
-                let init = self.expr_synth().gen_expr(env, &Ty::Struct(sid), None, 1);
-                let name = env.fresh_var("sv_st");
-                env.declare(name.clone(), Ty::Struct(sid), BindingState::LiveOwned, None, None);
-                stmts.push(Stmt::Let {
-                    name: name.clone(),
-                    ty: Ty::Struct(sid),
-                    init: init.expr,
-                });
-                (name, sf, intf, ip)
-            };
+            let (st_name, str_field, int_field, int_prim) =
+                if !existing.is_empty() && self.rng.gen_bool(0.50) {
+                    existing[self.rng.gen_range(0..existing.len())].clone()
+                } else {
+                    let (sid, sf, intf, ip) =
+                        candidates[self.rng.gen_range(0..candidates.len())].clone();
+                    let init = self.expr_synth().gen_expr(env, &Ty::Struct(sid), None, 1);
+                    let name = env.fresh_var("sv_st");
+                    env.declare(
+                        name.clone(),
+                        Ty::Struct(sid),
+                        BindingState::LiveOwned,
+                        None,
+                        None,
+                    );
+                    stmts.push(Stmt::Let {
+                        name: name.clone(),
+                        ty: Ty::Struct(sid),
+                        init: init.expr,
+                    });
+                    (name, sf, intf, ip)
+                };
 
             // Slice `st.str_field[lo..hi]` inside a scoped block so the borrow ends cleanly afterwards!
             let lo = self.rng.gen_range(0u64..=2u64);
@@ -1080,9 +1097,9 @@ impl<'a> StmtSynth<'a> {
                     try_q: false,
                 },
             ));
-            let sib_hash = self
-                .expr_synth()
-                .hash_expr(Expr::Place(int_sibling), &Ty::Prim(int_prim), env);
+            let sib_hash =
+                self.expr_synth()
+                    .hash_expr(Expr::Place(int_sibling), &Ty::Prim(int_prim), env);
             inner_stmts.push(mix_into(acc_var, sib_hash));
 
             env.pop_scope();
@@ -1154,8 +1171,8 @@ impl<'a> StmtSynth<'a> {
         } else {
             // `Box.new(move ...)` + `.view()` locking the Box inside an inner block!
             let inner_ty = if !self.tg.concrete_structs.is_empty() && self.rng.gen_bool(0.65) {
-                let sid = self.tg.concrete_structs
-                    [self.rng.gen_range(0..self.tg.concrete_structs.len())];
+                let sid =
+                    self.tg.concrete_structs[self.rng.gen_range(0..self.tg.concrete_structs.len())];
                 Ty::Struct(sid)
             } else {
                 Ty::str_ty()
@@ -1193,9 +1210,11 @@ impl<'a> StmtSynth<'a> {
                 None,
                 None,
             );
-            let vh = self
-                .expr_synth()
-                .hash_expr(Expr::Place(Place::var(view_name.clone())), &view_ty, env);
+            let vh = self.expr_synth().hash_expr(
+                Expr::Place(Place::var(view_name.clone())),
+                &view_ty,
+                env,
+            );
             env.pop_scope();
 
             vec![
@@ -1354,7 +1373,10 @@ impl<'a> StmtSynth<'a> {
         // `TryCatch` exercising conditional `fail` + exhaustive error recovery!
         if let Some(eid) = self.tg.error_enum {
             let cond = self.expr_synth().gen_expr(env, &Ty::bool(), None, 1).expr;
-            let err_val = self.expr_synth().gen_expr(env, &Ty::Enum(eid), None, 1).expr;
+            let err_val = self
+                .expr_synth()
+                .gen_expr(env, &Ty::Enum(eid), None, 1)
+                .expr;
             let ok_val = self.expr_synth().gen_expr(env, &Ty::u64(), None, 1).expr;
             let catch_arms = self.expr_synth().build_error_catch_arms(eid, &Ty::u64());
             let tc_expr = Expr::TryCatch {
@@ -1673,7 +1695,8 @@ impl<'a> StmtSynth<'a> {
         // or pure `u64` worker computation!
         let t2_name = env.fresh_var("tk");
         if !self.tg.concrete_structs.is_empty() && self.rng.gen_bool(0.55) {
-            let sid = self.tg.concrete_structs[self.rng.gen_range(0..self.tg.concrete_structs.len())];
+            let sid =
+                self.tg.concrete_structs[self.rng.gen_range(0..self.tg.concrete_structs.len())];
             let st_ty = Ty::Struct(sid);
             let mut fork_env = Env::new();
             fork_env.declare(
@@ -1799,10 +1822,26 @@ impl<'a> StmtSynth<'a> {
         scope_stmts.push(mix_into(acc_var, Expr::Place(Place::var(a1))));
 
         vec![
-            Stmt::Let { name: s1_name, ty: Ty::u64(), init: s1_val },
-            Stmt::Let { name: s2_name, ty: Ty::u64(), init: s2_val },
-            Stmt::Let { name: sa_name, ty: Ty::u64(), init: sa_val },
-            Stmt::Let { name: sb_name, ty: Ty::u64(), init: sb_val },
+            Stmt::Let {
+                name: s1_name,
+                ty: Ty::u64(),
+                init: s1_val,
+            },
+            Stmt::Let {
+                name: s2_name,
+                ty: Ty::u64(),
+                init: s2_val,
+            },
+            Stmt::Let {
+                name: sa_name,
+                ty: Ty::u64(),
+                init: sa_val,
+            },
+            Stmt::Let {
+                name: sb_name,
+                ty: Ty::u64(),
+                init: sb_val,
+            },
             Stmt::Scope {
                 max_concurrency: max_conc,
                 body: Block::from_stmts(scope_stmts),
@@ -1819,7 +1858,8 @@ impl<'a> StmtSynth<'a> {
             } else if roll < 68 {
                 return Ty::bool();
             } else if roll < 80 && !self.tg.refined_meta.is_empty() {
-                let rid = self.tg.refined_meta[self.rng.gen_range(0..self.tg.refined_meta.len())].id;
+                let rid =
+                    self.tg.refined_meta[self.rng.gen_range(0..self.tg.refined_meta.len())].id;
                 return Ty::Refined(rid);
             } else if roll < 90 {
                 let p = ALL_INT_TYS[self.rng.gen_range(0..ALL_INT_TYS.len())];
@@ -1865,11 +1905,8 @@ impl<'a> StmtSynth<'a> {
                     0 => Ty::u64(),
                     1 => Ty::str_ty(),
                     _ => {
-                        if let Some(&sid) = self
-                            .tg
-                            .traits
-                            .first()
-                            .and_then(|t| t.impl_structs.first())
+                        if let Some(&sid) =
+                            self.tg.traits.first().and_then(|t| t.impl_structs.first())
                         {
                             Ty::Struct(sid)
                         } else {

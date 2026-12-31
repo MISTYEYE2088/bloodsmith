@@ -254,9 +254,7 @@ where
         if kept_dead.len() < dead_now.len() {
             let mut keep_r = used_now.refined;
             keep_r.extend(kept_dead);
-            if let Some(updated) =
-                prune_and_remap_types(prog, &all_structs, &all_enums, &keep_r)
-            {
+            if let Some(updated) = prune_and_remap_types(prog, &all_structs, &all_enums, &keep_r) {
                 *prog = updated;
                 changed = true;
             }
@@ -279,9 +277,7 @@ where
         if kept_dead.len() < dead_now.len() {
             let mut keep_s = used_now.structs;
             keep_s.extend(kept_dead);
-            if let Some(updated) =
-                prune_and_remap_types(prog, &keep_s, &all_enums, &all_refined)
-            {
+            if let Some(updated) = prune_and_remap_types(prog, &keep_s, &all_enums, &all_refined) {
                 *prog = updated;
                 changed = true;
             }
@@ -304,8 +300,7 @@ where
         if kept_dead.len() < dead_now.len() {
             let mut keep_e = used_now.enums;
             keep_e.extend(kept_dead);
-            if let Some(updated) =
-                prune_and_remap_types(prog, &all_structs, &keep_e, &all_refined)
+            if let Some(updated) = prune_and_remap_types(prog, &all_structs, &keep_e, &all_refined)
             {
                 *prog = updated;
                 changed = true;
@@ -367,7 +362,9 @@ where
             if oracle.exhausted() {
                 break;
             }
-            let Some(mut body) = prog.types.traits[tr_idx].methods[m_idx].default_body.clone()
+            let Some(mut body) = prog.types.traits[tr_idx].methods[m_idx]
+                .default_body
+                .clone()
             else {
                 continue;
             };
@@ -616,14 +613,21 @@ where
             }
         }
         Stmt::Defer { body } => {
-            let rebuild_body = |new_body: &Block| rebuild(&Stmt::Defer { body: new_body.clone() });
+            let rebuild_body = |new_body: &Block| {
+                rebuild(&Stmt::Defer {
+                    body: new_body.clone(),
+                })
+            };
             if reduce_block(body, oracle, &rebuild_body)? {
                 changed = true;
             }
         }
         Stmt::ErrDefer { body } => {
-            let rebuild_body =
-                |new_body: &Block| rebuild(&Stmt::ErrDefer { body: new_body.clone() });
+            let rebuild_body = |new_body: &Block| {
+                rebuild(&Stmt::ErrDefer {
+                    body: new_body.clone(),
+                })
+            };
             if reduce_block(body, oracle, &rebuild_body)? {
                 changed = true;
             }
@@ -901,9 +905,7 @@ fn stmt_has_nested_blocks(st: &Stmt) -> bool {
         Stmt::Let { init, .. } | Stmt::LetTuple { init, .. } => expr_has_nested_blocks(init),
         Stmt::Assign { value, .. } => expr_has_nested_blocks(value),
         Stmt::Expr(e) | Stmt::Fail(e) | Stmt::Assert(e) => expr_has_nested_blocks(e),
-        Stmt::AssertEq { lhs, rhs } => {
-            expr_has_nested_blocks(lhs) || expr_has_nested_blocks(rhs)
-        }
+        Stmt::AssertEq { lhs, rhs } => expr_has_nested_blocks(lhs) || expr_has_nested_blocks(rhs),
         Stmt::Return(Some(e)) | Stmt::Break(Some(e)) => expr_has_nested_blocks(e),
         Stmt::Return(None) | Stmt::Break(None) | Stmt::Continue(_) => false,
     }
@@ -1011,13 +1013,11 @@ fn splice_stmts(stmts: &[Stmt], idx: usize, replacement: &[Stmt]) -> Vec<Stmt> {
 
 fn pattern_is_binding_free(pat: &Pattern) -> bool {
     match pat {
-        Pattern::Wild
-        | Pattern::IntLit(_, _)
-        | Pattern::BoolLit(_)
-        | Pattern::OptionNone => true,
+        Pattern::Wild | Pattern::IntLit(_, _) | Pattern::BoolLit(_) | Pattern::OptionNone => true,
         Pattern::Ident(_) | Pattern::OptionSome(_) => false,
-        Pattern::EnumVariant { bindings, .. }
-        | Pattern::LeadingDotVariant { bindings, .. } => bindings.is_empty(),
+        Pattern::EnumVariant { bindings, .. } | Pattern::LeadingDotVariant { bindings, .. } => {
+            bindings.is_empty()
+        }
         Pattern::Or(ps) => ps.iter().all(pattern_is_binding_free),
     }
 }
@@ -1046,9 +1046,7 @@ fn stmt_has_bare_loop_ctrl(st: &Stmt) -> bool {
         Stmt::Let { init, .. } | Stmt::LetTuple { init, .. } => expr_has_bare_loop_ctrl(init),
         Stmt::Assign { value, .. } => expr_has_bare_loop_ctrl(value),
         Stmt::Expr(e) | Stmt::Fail(e) | Stmt::Assert(e) => expr_has_bare_loop_ctrl(e),
-        Stmt::AssertEq { lhs, rhs } => {
-            expr_has_bare_loop_ctrl(lhs) || expr_has_bare_loop_ctrl(rhs)
-        }
+        Stmt::AssertEq { lhs, rhs } => expr_has_bare_loop_ctrl(lhs) || expr_has_bare_loop_ctrl(rhs),
         Stmt::Return(Some(e)) => expr_has_bare_loop_ctrl(e),
         Stmt::Return(None) => false,
     }
@@ -1064,9 +1062,7 @@ fn expr_has_bare_loop_ctrl(e: &Expr) -> bool {
             catch_arms,
         } => {
             block_has_bare_loop_ctrl(try_blk)
-                || catch_arms
-                    .iter()
-                    .any(|a| block_has_bare_loop_ctrl(&a.body))
+                || catch_arms.iter().any(|a| block_has_bare_loop_ctrl(&a.body))
         }
         _ => false,
     }
@@ -1087,9 +1083,7 @@ fn stmt_mentions_var(st: &Stmt, var: &str) -> bool {
             place_mentions_var(place, var) || expr_mentions_var(value, var)
         }
         Stmt::Expr(e) | Stmt::Fail(e) | Stmt::Assert(e) => expr_mentions_var(e, var),
-        Stmt::AssertEq { lhs, rhs } => {
-            expr_mentions_var(lhs, var) || expr_mentions_var(rhs, var)
-        }
+        Stmt::AssertEq { lhs, rhs } => expr_mentions_var(lhs, var) || expr_mentions_var(rhs, var),
         Stmt::If {
             cond,
             then_blk,
@@ -1113,8 +1107,7 @@ fn stmt_mentions_var(st: &Stmt, var: &str) -> bool {
                 || block_mentions_var(body, var)
         }
         Stmt::Loop { inits, body } => {
-            inits.iter().any(|(_, _, e)| expr_mentions_var(e, var))
-                || block_mentions_var(body, var)
+            inits.iter().any(|(_, _, e)| expr_mentions_var(e, var)) || block_mentions_var(body, var)
         }
         Stmt::Match { scrutinee, arms } => {
             expr_mentions_var(scrutinee, var)
@@ -1161,8 +1154,7 @@ fn expr_mentions_var(e: &Expr, var: &str) -> bool {
         | Expr::AssocCall { args, .. }
         | Expr::BuiltinCall { args, .. } => args.iter().any(|a| expr_mentions_var(&a.expr, var)),
         Expr::MethodCall { receiver, args, .. } => {
-            expr_mentions_var(receiver, var)
-                || args.iter().any(|a| expr_mentions_var(&a.expr, var))
+            expr_mentions_var(receiver, var) || args.iter().any(|a| expr_mentions_var(&a.expr, var))
         }
         Expr::StructLit { fields, rest, .. } => {
             fields.iter().any(|(_, v)| expr_mentions_var(v, var))
@@ -1173,9 +1165,10 @@ fn expr_mentions_var(e: &Expr, var: &str) -> bool {
         | Expr::GenericEnumLit { fields, .. } => {
             fields.iter().any(|(_, v)| expr_mentions_var(v, var))
         }
-        Expr::TupleLit(xs) | Expr::ArrayLit(xs) | Expr::VecLit { elems: xs, .. } | Expr::All(xs) => {
-            xs.iter().any(|x| expr_mentions_var(x, var))
-        }
+        Expr::TupleLit(xs)
+        | Expr::ArrayLit(xs)
+        | Expr::VecLit { elems: xs, .. }
+        | Expr::All(xs) => xs.iter().any(|x| expr_mentions_var(x, var)),
         Expr::IfExpr {
             cond,
             then_expr,
@@ -1201,9 +1194,7 @@ fn expr_mentions_var(e: &Expr, var: &str) -> bool {
                 })
         }
         Expr::StrSliceView { base, lo, hi } => {
-            expr_mentions_var(base, var)
-                || expr_mentions_var(lo, var)
-                || expr_mentions_var(hi, var)
+            expr_mentions_var(base, var) || expr_mentions_var(lo, var) || expr_mentions_var(hi, var)
         }
     }
 }
@@ -2311,9 +2302,10 @@ fn expr_weight(e: &Expr) -> usize {
         | Expr::GenericEnumLit { fields, .. } => {
             1 + fields.iter().map(|(_, v)| expr_weight(v)).sum::<usize>()
         }
-        Expr::TupleLit(xs) | Expr::ArrayLit(xs) | Expr::VecLit { elems: xs, .. } | Expr::All(xs) => {
-            1 + xs.iter().map(expr_weight).sum::<usize>()
-        }
+        Expr::TupleLit(xs)
+        | Expr::ArrayLit(xs)
+        | Expr::VecLit { elems: xs, .. }
+        | Expr::All(xs) => 1 + xs.iter().map(expr_weight).sum::<usize>(),
         Expr::IfExpr {
             cond,
             then_expr,
@@ -2364,7 +2356,8 @@ where
         Place::Var(_) => Ok(false),
         Place::Field(base, f) => {
             let fname = f.clone();
-            let rebuild_b = |nb: &Place| rebuild(&Place::Field(Box::new(nb.clone()), fname.clone()));
+            let rebuild_b =
+                |nb: &Place| rebuild(&Place::Field(Box::new(nb.clone()), fname.clone()));
             simplify_place_exprs(base, oracle, &rebuild_b)
         }
         Place::TupleIdx(base, idx) => {
@@ -2611,7 +2604,10 @@ where
             };
             simplify_expr(idx, oracle, &rebuild_i)?
         }
-        Expr::Cast { expr: inner, target } => {
+        Expr::Cast {
+            expr: inner,
+            target,
+        } => {
             let t = *target;
             let rebuild_in = |ne: &Expr| {
                 rebuild(&Expr::Cast {
@@ -2935,7 +2931,8 @@ where
                         catch_arms: next,
                     })
                 };
-                if simplify_block_exprs(&mut catch_arms[arm_idx].body, None, oracle, &rebuild_arm)? {
+                if simplify_block_exprs(&mut catch_arms[arm_idx].body, None, oracle, &rebuild_arm)?
+                {
                     c = true;
                 }
             }
@@ -2973,14 +2970,16 @@ where
             let mut c = false;
             {
                 let v_snap = v.clone();
-                let rebuild_h = |nh: &Expr| rebuild(&Expr::HashMix(Box::new(nh.clone()), v_snap.clone()));
+                let rebuild_h =
+                    |nh: &Expr| rebuild(&Expr::HashMix(Box::new(nh.clone()), v_snap.clone()));
                 if simplify_expr(h, oracle, &rebuild_h)? {
                     c = true;
                 }
             }
             if !oracle.exhausted() {
                 let h_snap = h.clone();
-                let rebuild_v = |nv: &Expr| rebuild(&Expr::HashMix(h_snap.clone(), Box::new(nv.clone())));
+                let rebuild_v =
+                    |nv: &Expr| rebuild(&Expr::HashMix(h_snap.clone(), Box::new(nv.clone())));
                 if simplify_expr(v, oracle, &rebuild_v)? {
                     c = true;
                 }
@@ -3217,8 +3216,7 @@ where
     // breaking the mutual `service ... default Layer` <-> `layer Layer: Service` cycle.
     if !prog.types.services.is_empty() && !oracle.exhausted() {
         let orig_svcs = prog.types.services.clone();
-        let all_svc_names: BTreeSet<String> =
-            orig_svcs.iter().map(|s| s.name.clone()).collect();
+        let all_svc_names: BTreeSet<String> = orig_svcs.iter().map(|s| s.name.clone()).collect();
         let snap = prog.clone();
         let reduced_svcs = ddmin_vec(&orig_svcs, oracle, |sub| {
             let kept_names: BTreeSet<&str> = sub.iter().map(|s| s.name.as_str()).collect();

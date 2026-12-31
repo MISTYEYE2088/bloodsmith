@@ -253,8 +253,7 @@ pub(crate) fn ensure_sancov_cc_wrapper_with_timeout(
         )
     })?;
 
-    let src_matches =
-        fs::read(&rt_src).is_ok_and(|existing| existing == SANCOV_RT_C.as_bytes());
+    let src_matches = fs::read(&rt_src).is_ok_and(|existing| existing == SANCOV_RT_C.as_bytes());
     let obj_ready = fs::metadata(&rt_obj).is_ok_and(|meta| meta.is_file() && meta.len() > 0);
 
     if !src_matches {

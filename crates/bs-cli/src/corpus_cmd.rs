@@ -16,12 +16,8 @@ use bs_corpus::{
     ensure_standalone_test_harness, load_corpus, mutate_blood_ast, reduce_blood_cst, DonorPool,
     ParsedBlood,
 };
-use bs_cov::{
-    CorpusQueue, CoverageDelta, CoverageSnapshot, GlobalCoverage, DEFAULT_MAX_ENTRIES,
-};
-use bs_exec::{
-    summarize_slot_outcomes, FindingKind, ModeRun, OracleMode, Outcome, Runner,
-};
+use bs_cov::{CorpusQueue, CoverageDelta, CoverageSnapshot, GlobalCoverage, DEFAULT_MAX_ENTRIES};
+use bs_exec::{summarize_slot_outcomes, FindingKind, ModeRun, OracleMode, Outcome, Runner};
 use bs_gen::synth::{synthesize_program, SynthProfile};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -133,19 +129,23 @@ pub fn run_hunt_corpus(args: HuntCorpusArgs) -> Result<()> {
     let queue_path = args.out.join("corpus_queue.json");
 
     let mut global_cov = if args.resume && cov_state_path.is_file() {
-        GlobalCoverage::load_binary(&cov_state_path).unwrap_or_else(|err| {
-            eprintln!("[corpus-ast] warning: failed to resume coverage_state.bin ({err}); starting fresh");
-            GlobalCoverage::new()
-        })
+        GlobalCoverage::load_binary(&cov_state_path).with_context(|| {
+            format!(
+                "failed to resume coverage state {} (refusing to overwrite corrupt file)",
+                cov_state_path.display()
+            )
+        })?
     } else {
         GlobalCoverage::new()
     };
 
     let mut queue = if args.resume && queue_path.is_file() {
-        CorpusQueue::load_json(&queue_path).unwrap_or_else(|err| {
-            eprintln!("[corpus-ast] warning: failed to resume corpus_queue.json ({err}); starting fresh");
-            CorpusQueue::new(DEFAULT_MAX_ENTRIES)
-        })
+        CorpusQueue::load_json(&queue_path).with_context(|| {
+            format!(
+                "failed to resume corpus queue {} (refusing to overwrite corrupt file)",
+                queue_path.display()
+            )
+        })?
     } else {
         CorpusQueue::new(DEFAULT_MAX_ENTRIES)
     };
@@ -165,9 +165,7 @@ pub fn run_hunt_corpus(args: HuntCorpusArgs) -> Result<()> {
     )?;
 
     if queue.is_empty() && initial_seeds.is_empty() {
-        bail!(
-            "corpus queue is empty; supply --corpus-dir <DIR> and/or --seed-from-synth <N> > 0"
-        );
+        bail!("corpus queue is empty; supply --corpus-dir <DIR> and/or --seed-from-synth <N> > 0");
     }
 
     let wave_cfg = CorpusWaveConfig {
@@ -232,13 +230,10 @@ pub fn collect_initial_seeds(
     let existing_donors_empty = donors.is_empty();
 
     if !corpus_dirs.is_empty() && max_corpus_files > 0 {
-        let valid_dirs: Vec<PathBuf> = corpus_dirs
-            .iter()
-            .filter(|d| d.exists())
-            .cloned()
-            .collect();
+        let valid_dirs: Vec<PathBuf> = corpus_dirs.iter().filter(|d| d.exists()).cloned().collect();
         if !valid_dirs.is_empty() {
-            let (seeds, loaded_donors) = load_corpus(&valid_dirs, max_corpus_files, max_file_bytes)?;
+            let (seeds, loaded_donors) =
+                load_corpus(&valid_dirs, max_corpus_files, max_file_bytes)?;
             if existing_donors_empty {
                 *donors = loaded_donors;
             } else {
@@ -442,6 +437,7 @@ pub fn run_corpus_wave(
         })?;
 
         let mut batch_new_edges = 0u32;
+        let mut batch_next_seed = store.state.next_seed;
 
         for ev in evals {
             result.mutants_evaluated += 1;
@@ -451,8 +447,8 @@ pub fn run_corpus_wave(
 
             result.metrics.generated += 1;
             store.state.total_generated += 1;
-            if ev.mutant.seed + 1 > store.state.next_seed {
-                store.state.next_seed = ev.mutant.seed + 1;
+            if ev.mutant.seed + 1 > batch_next_seed {
+                batch_next_seed = ev.mutant.seed + 1;
             }
 
             if ev.check_crashed || ev.check_timed_out {
@@ -615,6 +611,10 @@ pub fn run_corpus_wave(
             }
         }
 
+        // Advance `next_seed` watermark only after all findings in this batch have been dropped.
+        if batch_next_seed > store.state.next_seed {
+            store.state.next_seed = batch_next_seed;
+        }
         batches_run += 1;
         let batch_ms = batch_start.elapsed().as_millis();
         store.state.elapsed_ms_total += batch_ms;
@@ -675,7 +675,8 @@ fn warm_up_initial_seeds(
     result: &mut CorpusWaveResult,
 ) -> Result<()> {
     // Filter out seeds already present in `queue` (important on `--resume` or later marathon waves).
-    let existing_sources: HashSet<&str> = queue.entries().iter().map(|e| e.source.as_str()).collect();
+    let existing_sources: HashSet<&str> =
+        queue.entries().iter().map(|e| e.source.as_str()).collect();
     let fresh: Vec<&(String, String)> = initial_seeds
         .iter()
         .filter(|(src, _)| !existing_sources.contains(src.as_str()))
@@ -931,9 +932,7 @@ fn eval_corpus_mutant(
             match primary.outcomes.first() {
                 Some(Outcome::Value { .. }) => values += 1,
                 Some(
-                    Outcome::Trap { .. }
-                    | Outcome::SafetyViolation { .. }
-                    | Outcome::Crash { .. },
+                    Outcome::Trap { .. } | Outcome::SafetyViolation { .. } | Outcome::Crash { .. },
                 ) => traps += 1,
                 _ => {}
             }
@@ -1164,7 +1163,8 @@ fn sig_matches(target: &str, actual: &str) -> bool {
     }
     // Allow line-number/detail variations within the same bug channel & mode prefix
     // (e.g., `corpus:check_crash:...`, `corpus:crash:llvm-ir:...`, `corpus:invalid_ir:wasm32:...`).
-    if let (Some(t_prefix), Some(a_prefix)) = (sig_channel_prefix(target), sig_channel_prefix(actual))
+    if let (Some(t_prefix), Some(a_prefix)) =
+        (sig_channel_prefix(target), sig_channel_prefix(actual))
     {
         return t_prefix == a_prefix;
     }
@@ -1206,7 +1206,10 @@ fn save_corpus_checkpoints(
     queue: &CorpusQueue,
 ) -> Result<()> {
     global_cov.save_binary(&out_dir.join("coverage_state.bin"))?;
-    atomic_write_json(&out_dir.join("coverage_summary.json"), &global_cov.summary())?;
+    atomic_write_json(
+        &out_dir.join("coverage_summary.json"),
+        &global_cov.summary(),
+    )?;
     queue.save_json(&out_dir.join("corpus_queue.json"))?;
     Ok(())
 }
@@ -1252,8 +1255,14 @@ mod tests {
             "donor pool must extract CST snippets from real + synth sources"
         );
         assert!(donors.total_snippets() >= 10);
-        assert!(queue.entries().iter().any(|e| e.origin == "corpus:sample_a"));
-        assert!(queue.entries().iter().any(|e| e.origin.starts_with("synth:")));
+        assert!(queue
+            .entries()
+            .iter()
+            .any(|e| e.origin == "corpus:sample_a"));
+        assert!(queue
+            .entries()
+            .iter()
+            .any(|e| e.origin.starts_with("synth:")));
     }
 
     #[test]
@@ -1411,8 +1420,7 @@ exit 0
         );
         fs::write(&mock_bin, script).expect("write mock script");
         #[cfg(unix)]
-        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755))
-            .expect("chmod 0755");
+        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
 
         let runner = Runner::new(bs_exec::RunnerConfig {
             compiler: mock_bin.clone(),

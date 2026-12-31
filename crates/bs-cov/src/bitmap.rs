@@ -466,11 +466,7 @@ impl GlobalCoverage {
             edge_freq.push(read_u32_le(chunk));
         }
 
-        let covered_edges = edge_freq
-            .iter()
-            .skip(1)
-            .filter(|&&freq| freq > 0)
-            .count() as u32;
+        let covered_edges = edge_freq.iter().skip(1).filter(|&&freq| freq > 0).count() as u32;
 
         Ok(Self {
             total_edges,
@@ -660,7 +656,9 @@ mod tests {
 
         // Overwriting existing checkpoint atomically leaves no stray temp files.
         global.observe(&CoverageSnapshot::from_hit_edges(200, &[199]));
-        global.save_binary(&checkpoint).expect("overwrite save_binary");
+        global
+            .save_binary(&checkpoint)
+            .expect("overwrite save_binary");
         let reloaded = GlobalCoverage::load_binary(&checkpoint).expect("reload");
         assert_eq!(reloaded.covered_edges(), 6);
         let entries: Vec<_> = fs::read_dir(checkpoint.parent().expect("parent"))

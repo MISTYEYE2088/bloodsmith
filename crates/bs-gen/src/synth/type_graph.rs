@@ -89,9 +89,10 @@ impl TypeGraph {
                 .fields
                 .iter()
                 .find(|f| matches!(f.ty, Ty::Prim(PrimTy::Str)));
-            let int_f = s.fields.iter().find_map(|f| {
-                f.ty.prim_int().map(|p| (f.name.clone(), p))
-            });
+            let int_f = s
+                .fields
+                .iter()
+                .find_map(|f| f.ty.prim_int().map(|p| (f.name.clone(), p)));
             if let (Some(sf), Some((iname, ip))) = (str_f, int_f) {
                 out.push((sid, sf.name.clone(), iname, ip));
             }
@@ -214,11 +215,7 @@ pub fn ty_max_align(ty: &Ty, tt: &TypeTable) -> u32 {
         | Ty::TypeParam(_)
         | Ty::Inferred => 8,
         Ty::Array(inner, _) | Ty::Option(inner) => ty_max_align(inner, tt),
-        Ty::Tuple(elems) => elems
-            .iter()
-            .map(|t| ty_max_align(t, tt))
-            .max()
-            .unwrap_or(1),
+        Ty::Tuple(elems) => elems.iter().map(|t| ty_max_align(t, tt)).max().unwrap_or(1),
         Ty::Struct(sid) => tt
             .structs
             .get(*sid)
@@ -493,7 +490,12 @@ pub fn hash_value_expr(expr: Expr, ty: &Ty, tt: &TypeTable, tmp_id: &mut usize) 
             let acc_name = format!("_oh{}", *tmp_id);
             let bind_name = format!("_ov{}", *tmp_id);
             *tmp_id += 1;
-            let some_h = hash_value_expr(Expr::Place(Place::var(bind_name.clone())), inner, tt, tmp_id);
+            let some_h = hash_value_expr(
+                Expr::Place(Place::var(bind_name.clone())),
+                inner,
+                tt,
+                tmp_id,
+            );
             Expr::BlockExpr(Box::new(Block::with_tail(
                 vec![
                     Stmt::Let {
@@ -695,7 +697,8 @@ pub fn hash_value_expr(expr: Expr, ty: &Ty, tt: &TypeTable, tmp_id: &mut usize) 
             let mut arms = Vec::with_capacity(edef.variants.len());
             for (vi, v) in edef.variants.iter().enumerate() {
                 let mut bindings = Vec::new();
-                let mut arm_h = Expr::Lit(Literal::U64((vi as u64).wrapping_add(1).wrapping_mul(37)));
+                let mut arm_h =
+                    Expr::Lit(Literal::U64((vi as u64).wrapping_add(1).wrapping_mul(37)));
                 for f in &v.fields {
                     let bname = format!("_eb{}", *tmp_id);
                     *tmp_id += 1;
@@ -739,7 +742,8 @@ pub fn hash_value_expr(expr: Expr, ty: &Ty, tt: &TypeTable, tmp_id: &mut usize) 
             let mut arms = Vec::with_capacity(edef.variants.len());
             for (vi, v) in edef.variants.iter().enumerate() {
                 let mut bindings = Vec::new();
-                let mut arm_h = Expr::Lit(Literal::U64((vi as u64).wrapping_add(1).wrapping_mul(53)));
+                let mut arm_h =
+                    Expr::Lit(Literal::U64((vi as u64).wrapping_add(1).wrapping_mul(53)));
                 for f in &v.fields {
                     let bname = format!("_gb{}", *tmp_id);
                     *tmp_id += 1;
@@ -1131,10 +1135,30 @@ pub fn synthesize_type_graph(cfg: &SynthConfig, rng: &mut ChaCha8Rng) -> TypeGra
         // Wide (>24B sret) payload variant
         let wide_fields = match rng.gen_range(0..3) {
             0 => vec![
-                FieldDef { name: "w0".into(), ty: Ty::u64(), is_pub: true, default_expr: None },
-                FieldDef { name: "w1".into(), ty: Ty::i64(), is_pub: true, default_expr: None },
-                FieldDef { name: "w2".into(), ty: Ty::u64(), is_pub: true, default_expr: None },
-                FieldDef { name: "w3".into(), ty: Ty::u64(), is_pub: true, default_expr: None },
+                FieldDef {
+                    name: "w0".into(),
+                    ty: Ty::u64(),
+                    is_pub: true,
+                    default_expr: None,
+                },
+                FieldDef {
+                    name: "w1".into(),
+                    ty: Ty::i64(),
+                    is_pub: true,
+                    default_expr: None,
+                },
+                FieldDef {
+                    name: "w2".into(),
+                    ty: Ty::u64(),
+                    is_pub: true,
+                    default_expr: None,
+                },
+                FieldDef {
+                    name: "w3".into(),
+                    ty: Ty::u64(),
+                    is_pub: true,
+                    default_expr: None,
+                },
             ],
             1 => vec![
                 FieldDef {
@@ -1143,12 +1167,32 @@ pub fn synthesize_type_graph(cfg: &SynthConfig, rng: &mut ChaCha8Rng) -> TypeGra
                     is_pub: true,
                     default_expr: None,
                 },
-                FieldDef { name: "flag".into(), ty: Ty::bool(), is_pub: true, default_expr: None },
+                FieldDef {
+                    name: "flag".into(),
+                    ty: Ty::bool(),
+                    is_pub: true,
+                    default_expr: None,
+                },
             ],
             _ => vec![
-                FieldDef { name: "label".into(), ty: Ty::str_ty(), is_pub: true, default_expr: None },
-                FieldDef { name: "a".into(), ty: Ty::u64(), is_pub: true, default_expr: None },
-                FieldDef { name: "b".into(), ty: Ty::i64(), is_pub: true, default_expr: None },
+                FieldDef {
+                    name: "label".into(),
+                    ty: Ty::str_ty(),
+                    is_pub: true,
+                    default_expr: None,
+                },
+                FieldDef {
+                    name: "a".into(),
+                    ty: Ty::u64(),
+                    is_pub: true,
+                    default_expr: None,
+                },
+                FieldDef {
+                    name: "b".into(),
+                    ty: Ty::i64(),
+                    is_pub: true,
+                    default_expr: None,
+                },
             ],
         };
         variants.push(VariantDef {
@@ -1429,8 +1473,12 @@ pub fn synthesize_type_graph(cfg: &SynthConfig, rng: &mut ChaCha8Rng) -> TypeGra
         let mut impl_structs = Vec::new();
         for (idx, &sid) in concrete_structs.iter().enumerate() {
             if idx == 0 || rng.gen_bool(0.70) {
-                let body_expr =
-                    hash_value_expr(Expr::Place(Place::var("s")), &Ty::Struct(sid), &tt, &mut tmp_id);
+                let body_expr = hash_value_expr(
+                    Expr::Place(Place::var("s")),
+                    &Ty::Struct(sid),
+                    &tt,
+                    &mut tmp_id,
+                );
                 let tag_s = rng.gen_range(200u64..999u64) + (sid as u64) * 13 + (tk as u64) * 1000;
                 tt.add_impl(ImplDef {
                     type_params: vec![],

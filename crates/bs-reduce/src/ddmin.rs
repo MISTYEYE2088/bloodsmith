@@ -207,11 +207,17 @@ mod tests {
     #[test]
     fn ddmin_finds_minimal_subset_and_prefers_tail_removal() {
         let items: Vec<usize> = (0..16).collect();
-        let mut oracle =
-            BudgetOracle::new(|xs: &Vec<usize>| Ok(xs.contains(&1) && xs.contains(&5)), 200);
+        let mut oracle = BudgetOracle::new(
+            |xs: &Vec<usize>| Ok(xs.contains(&1) && xs.contains(&5)),
+            200,
+        );
         let out = ddmin_vec(&items, &mut oracle, |s| s.to_vec()).unwrap();
         assert_eq!(out, vec![1, 5]);
-        assert!(oracle.calls() < 30, "expected fast reduction, got {} calls", oracle.calls());
+        assert!(
+            oracle.calls() < 30,
+            "expected fast reduction, got {} calls",
+            oracle.calls()
+        );
     }
 
     #[test]

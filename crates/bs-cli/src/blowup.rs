@@ -122,7 +122,11 @@ pub fn run_hunt_blowup(
 
     let selected: Vec<&BlowupFamily> = match families_filter {
         Some(ref f) if !f.trim().is_empty() => {
-            let names: Vec<&str> = f.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+            let names: Vec<&str> = f
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
             ALL_BLOWUP_FAMILIES
                 .iter()
                 .filter(|fam| names.contains(&fam.name))
@@ -241,9 +245,15 @@ pub fn run_hunt_blowup(
             if let (Some(kind), Some(rsn)) = (hit_kind, reason) {
                 flagged = true;
                 flag_reason = Some(rsn.clone());
-                let sig = format!("blowup:{}:N={n}:{}", fam.name, rsn.chars().take(80).collect::<String>());
+                let sig = format!(
+                    "blowup:{}:N={n}:{}",
+                    fam.name,
+                    rsn.chars().take(80).collect::<String>()
+                );
                 let tags = vec!["blowup".into(), fam.name.into(), format!("N={n}")];
-                if let Some((bug_id, fp)) = store.register_hit_fingerprint("blowup", &kind, &sig, &tags) {
+                if let Some((bug_id, fp)) =
+                    store.register_hit_fingerprint("blowup", &kind, &sig, &tags)
+                {
                     let mut outcomes = HashMap::new();
                     outcomes.insert("check_elapsed_ms".into(), pt.elapsed_ms.to_string());
                     outcomes.insert("peak_rss_mb".into(), format!("{:.1}", pt.peak_rss_mb));
@@ -316,16 +326,15 @@ fn gen_multi_exit_owned_drops(n: usize) -> String {
         "namespace bsblow\n\npub enum DropErr { Code { v: u64 } }\n\npub fn multi_drop(k: u64) -> u64 fails { DropErr } {\n    let acc: u64 = k\n",
     );
     for i in 0..n {
-        let _ = writeln!(s, "    let s{i}: str = \"owned-heap-buffer-item-{i}-0123456789\"");
+        let _ = writeln!(
+            s,
+            "    let s{i}: str = \"owned-heap-buffer-item-{i}-0123456789\""
+        );
         let _ = writeln!(s, "    defer {{ acc ^= s{i}.len() }}");
         if i % 3 == 0 {
             let _ = writeln!(s, "    errdefer {{ acc ^= {i}u64 }}");
         }
-        let _ = writeln!(
-            s,
-            "    if k == {}u64 {{ return acc ^ s{i}.len() }}",
-            i + 1
-        );
+        let _ = writeln!(s, "    if k == {}u64 {{ return acc ^ s{i}.len() }}", i + 1);
         if i % 2 == 1 {
             let _ = writeln!(
                 s,
@@ -385,14 +394,14 @@ fn gen_view_origin_fanout(n: usize) -> String {
     );
     s.push_str("    let cur: view str = a0[0u64..4u64]\n");
     for i in 1..n {
-        let _ = writeln!(
-            s,
-            "    if sel == {i}u64 {{ cur = a{i}[0u64..4u64] }}"
-        );
+        let _ = writeln!(s, "    if sel == {i}u64 {{ cur = a{i}[0u64..4u64] }}");
     }
     s.push_str("    cur\n}\n\npub fn case_0() -> u64 {\n");
     for i in 0..n {
-        let _ = writeln!(s, "    let s{i}: str = \"view-origin-fanout-string-{i}-012345\"");
+        let _ = writeln!(
+            s,
+            "    let s{i}: str = \"view-origin-fanout-string-{i}-012345\""
+        );
     }
     let args: Vec<String> = (0..n).map(|i| format!("s{i}")).collect();
     let _ = writeln!(
@@ -450,7 +459,10 @@ fn gen_nested_defer_errdefer(n: usize) -> String {
         "namespace bsblow\n\npub enum NestErr { Hit { k: u64 } }\n\npub fn nested_drop(k: u64) -> u64 fails { NestErr } {\n    let acc: u64 = k\n",
     );
     for i in 0..n {
-        let _ = writeln!(s, "    let d{i}: str = \"nested-defer-owned-str-{i}-0123456\"");
+        let _ = writeln!(
+            s,
+            "    let d{i}: str = \"nested-defer-owned-str-{i}-0123456\""
+        );
         let _ = writeln!(s, "    defer {{ acc ^= d{i}.len() }}");
         let _ = writeln!(s, "    errdefer {{ acc ^= {i}u64 }}");
         let _ = writeln!(

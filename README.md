@@ -1,125 +1,128 @@
 # BloodSmith
 
-A **clean-room, coverage-guided, Csmith / YARPGen / EMI / AFLFast / C-Reduce-grade** automated compiler bug-finding platform for the [Blood](https://github.com/anomalyco/blood) programming language.
+An automated compiler fuzzing, differential testing, and bug-minimization toolkit for the [Blood](https://github.com/anomalyco/blood) programming language.
 
-BloodSmith pairs a **unified random-topology AST synthesizer** (with static closed-interval integer analysis emitting raw checked arithmetic & raw indexing, Blood ownership Rules 1–16, generics, traits/blanket impls, refined types, `std.mem.Arena`, `service`/`layer` effects, and `Tasks.Deterministic == PoolTasks` structured concurrency) with **real compiler-side LLVM SanitizerCoverage (`trace-pc-guard`) feedback**, **AFLFast / UCB1 power scheduling**, **real `tree-sitter-blood` parser-AST corpus mutation & cross-file subtree splicing**, **Profiled EMI**, **Metamorphic `M1..M7` transforms**, **4-file AST incremental cache soundness testing**, **linear-size compiler complexity/memory blowup probing**, and **9-pass AST + 5-pass CST structural reducers**.
+BloodSmith combines a strongly-typed random AST synthesizer, compiler-side LLVM SanitizerCoverage (`trace-pc-guard`) feedback, a `tree-sitter-blood` CST corpus mutator, Profiled EMI, Metamorphic `M1..M7` transforms, 4-file incremental compilation testing, linear-size complexity/RSS blowup probing, and multi-pass AST/CST reducers across an 8-crate Rust workspace.
 
-## Architecture (v4 Clean-Room 8-Crate Workspace)
+## Architecture (8-Crate Workspace)
 
 ```text
 crates/
 ├── bs-toolchain/ Git-SHA-keyed disk-cached Blood dev compiler builder
 │                 (`~/.cache/bloodsmith/toolchains/<sha12>/`), `--coverage` builder
 │                 injecting LLVM SanitizerCoverage (`trace-pc-guard`) + lock-free
-│                 `BSCOV001` bitset runtime (`blood-cov`) with zero upstream patches,
-│                 disk-backed `work_root` (never `/tmp` tmpfs), and automatic mixed-case
-│                 host Clang triple wrapper (`bloodsmith-clang`) for ASan/UBSan
-├── bs-cov/       Compiler-side `BSCOV001` coverage snapshot reader, global edge-frequency
-│                 bitmap (`GlobalCoverage`, resumable `BSGCOV01` checkpoint), AFLFast
-│                 rare-edge evolutionary `CorpusQueue`, and UCB1 multi-arm bandit
-│                 `CampaignPowerSchedule` for marathon energy allocation
-├── bs-corpus/    Official upstream `tree-sitter-blood` C parser compiled into Rust,
-│                 real-corpus loader & typed CST `DonorPool` (28 node kinds), 14-operator
-│                 structure-aware CST mutator & cross-file subtree splicer (validating
-│                 `!has_error()` after every edit), and 5-pass CST structural delta reducer
-├── bs-ast/       Strongly-typed Blood AST (Program, TypeTable, RefinedDef, StructDef,
-│                 EnumDef, TraitDef, ImplDef, ServiceDef, LayerDef, FnDecl, Place, Block,
-│                 Stmt, Expr, Pattern, Box<T>, view T, from { origins }, errdefer, scope,
-│                 fork, all, Closure, raw checked ops + SafeMath), standalone & slotted
-│                 batch pretty-printer, AST complexity & structural diversity metrics
-├── bs-gen/       Unified clean-room random-topology synthesizer (`synth/` — 5 profiles:
-│                 `synth-full`, `synth-prover`, `synth-generics`, `synth-ownership`,
-│                 `synth-concurrency`) with static integer `Interval` lattice & Blood
-│                 ownership Rules 1–16 state machine; lockstep Profiled EMI (`emi.rs`);
-│                 Metamorphic M1..M7 (`metamorphic.rs`); 4-file AST incremental mutator
-│                 (`inc_ast.rs`); negative soundness probes (`soundness.rs`)
-├── bs-exec/      16-oracle runner (`vm`, `llvm-dev`, `llvm-rel`, `x64`, `asan-dev`,
-│                 `asan-rel`, `ubsan`, `guard`, `guard-underflow`, `scrub-dev`, `scrub-rel`,
-│                 `llvm-ir`, `llvm-ir-rel`, `wasm32`, `lto-thin`, `lint`), `opt -passes=verify`,
-│                 `run_check_with_coverage` & `run_mode_with_coverage` (`blood-cov`),
-│                 `/proc/<pid>/status` VmHWM + JSON `peak_rss_bytes`, batch bisector
-├── bs-reduce/    9-pass fixed-point AST reducer (dead `refined`/`struct`/`enum` type
-│                 pruning with full `StructId`/`EnumId`/`RefinedId` AST remapping, trait/
-│                 impl/service+layer pruning, recursive block DDMin, CFG flattening,
-│                 expression simplification, attr/contract stripping) + metamorphic
-│                 (including M7 2-package split) and incremental edit-chain minimizers
-└── bs-cli/       Modular `bloodsmith` CLI (`toolchain`, `verify-gen`, `hunt`, `hunt-emi`,
-                  `hunt-meta`, `hunt-inc`, `hunt-corpus`, `hunt-blowup`, `marathon`,
-                  `reduce`, `emit`) + crash-safe atomic `RunStore` (`io.rs`)
+│                 `BSCOV001` bitset runtime (`blood-cov`), disk-backed `work_root`,
+│                 process-group timeout isolation, and mixed-case Clang triple wrapper
+├── bs-cov/       Compiler-side `BSCOV001` snapshot reader, resumable `BSGCOV01` global
+│                 edge-frequency bitmap (`GlobalCoverage`), rare-edge evolutionary
+│                 `CorpusQueue`, and UCB1 `CampaignPowerSchedule`
+├── bs-corpus/    Upstream `tree-sitter-blood` grammar parser (compiled via `cc` with
+│                 pinned `tree-sitter-cli@0.25.10` or offline `BLOODSMITH_TS_BLOOD_PARSER_DIR`),
+│                 real-corpus loader & 28-kind CST `DonorPool`, 14-operator CST mutator
+│                 enforcing `!has_error()`, and 5-pass CST structural delta reducer
+├── bs-ast/       Strongly-typed Blood AST (`Program`, `TypeTable`, refined/generic/trait/
+│                 impl/service/layer/closure/scope/fork/all, raw checked ops + SafeMath),
+│                 standalone & slotted batch pretty-printer, AST complexity/diversity stats
+├── bs-gen/       Unified random-topology synthesizer (`synth/` — 5 profiles: `synth-full`,
+│                 `synth-prover`, `synth-generics`, `synth-ownership`, `synth-concurrency`)
+│                 with static closed-interval integer analysis & ownership tracking;
+│                 Profiled EMI (`emi.rs`); Metamorphic `M1..M7` (`metamorphic.rs`);
+│                 4-file incremental AST generator (`inc_ast.rs`); negative probes (`soundness.rs`)
+├── bs-exec/      16-oracle runner (`vm`, `llvm-dev`, `llvm-rel`, `x64`, `asan-dev`, `asan-rel`,
+│                 `ubsan`, `guard`, `guard-underflow`, `scrub-dev`, `scrub-rel`, `llvm-ir`,
+│                 `llvm-ir-rel`, `wasm32`, `lto-thin`, `lint`), `opt -passes=verify`,
+│                 coverage-traced execution, bounded capture & POSIX process-group timeouts
+├── bs-reduce/    9-pass fixed-point AST reducer (dead type pruning with full ID remapping,
+│                 trait/impl/service pruning, recursive block DDMin, CFG flattening,
+│                 expression simplification, contract/attr stripping) + metamorphic &
+│                 incremental minimizers
+└── bs-cli/       CLI (`toolchain`, `verify-gen`, `hunt`, `hunt-emi`, `hunt-meta`,
+                  `hunt-inc`, `hunt-corpus`, `hunt-blowup`, `marathon`, `reduce`, `emit`)
+                  + crash-consistent atomic `RunStore` (`io.rs`)
 ```
 
-## Crash-Safe Per-Finding & Coverage Output Layout
+## Crash-Consistent Output & Resume Layout
 
-Every hunting command writes to `--out <run_dir>` with crash-safe atomic checkpoints (`--resume`) and drops **one standalone file per unique finding immediately upon detection**:
+Every hunting command writes to `--out <run_dir>` and drops one standalone file per unique finding immediately upon detection:
 
 ```text
 <run_dir>/
-├── config.json           # Resolved run configuration & Blood compiler version
-├── state.json            # Atomically updated checkpoint (`next_seed`, dedup set, counters)
-├── summary.json          # Atomically updated cumulative telemetry snapshot
+├── config.json           # Immutable initial run configuration (never silently overwritten on --resume)
+├── state.json            # Atomic checkpoint (`next_seed` watermark committed only after chunk findings drop)
+├── summary.json          # Atomic cumulative telemetry snapshot
 ├── coverage_state.bin    # Resumable global compiler edge-frequency bitmap (`BSGCOV01`)
-├── coverage_summary.json # Live covered/total compiler edges, rarity counts, discovery rate
-├── power_schedule.json   # UCB1 per-weapon adaptive energy multipliers & yield history
-├── corpus_queue.json     # Evolutionary AFLFast real-corpus + cross-pollinated synth queue
-├── events.jsonl          # Line-buffered append-only event stream
-└── findings/             # Immediately populated: ONE standalone file per unique bug
-    ├── BUG-0001-<fp8>-<campaign>-seed<S>.blood   # Minimized standalone Blood repro
-    ├── BUG-0001-<fp8>-<campaign>-seed<S>.json    # Outcomes, diagnostics, typed AST / CST info
-    ├── BUG-0002-<fp8>-inc-seed<S>-step<K>.md     # Multi-file incremental Markdown repro
-    └── BUG-0002-<fp8>-inc-seed<S>-step<K>.json   # Full & minimized multi-file snapshots
+├── coverage_summary.json # Covered/total compiler edges, rarity counts, discovery rate
+├── power_schedule.json   # Per-weapon UCB1 energy multipliers & yield history
+├── corpus_queue.json     # Evolutionary real-corpus + cross-pollinated synth queue
+├── events.jsonl          # Append-only event stream (including `resume_session` audit records)
+└── findings/             # One standalone repro + JSON artifact per unique finding
+```
+
+**Resume guarantees**:
+- `--resume` refuses to start if `state.json`, `config.json`, `coverage_state.bin`, `power_schedule.json`, or `corpus_queue.json` is corrupt (never silently overwriting damaged history).
+- `--resume` verifies compiler version and run mode match the checkpoint, preserves the original `config.json`, and logs each resume into `events.jsonl`.
+- `next_seed` advances only after all findings in the current chunk are written to disk; mid-chunk crashes replay safely with fingerprint deduplication.
+
+## Building & Testing
+
+### Offline / Reproducible `bs-corpus` Build
+`crates/bs-corpus/build.rs` compiles `tree-sitter-blood` from the vendored grammar (`vendor/tree-sitter-blood/`) using:
+1. `BLOODSMITH_TS_BLOOD_PARSER_DIR` (optional offline directory containing pre-generated `parser.c` and `tree_sitter/parser.h`, requiring no Node.js), else
+2. Atomic SHA-256 cache under `~/.cache/bloodsmith/ts-blood-cache/<sha12>/` (generated once via pinned `npx --yes tree-sitter-cli@0.25.10 generate`).
+
+### Verification Commands
+
+```bash
+# 1. Deterministic offline checks (CI gate — zero external Blood binary dependency)
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+
+# 2. Live Blood compiler integration tests (fail loudly if Blood toolchain is missing)
+cargo test --workspace --locked -- --ignored --nocapture
+
+# 3. Release binary
+cargo build --release --locked --bin bloodsmith
+```
+
+## Resource Guidelines (16 GiB / WSL Hosts)
+
+Building Blood from source or running high-concurrency fuzzing can exhaust memory on 16 GiB hosts:
+- Use `--jobs 1` when building toolchains with `bloodsmith toolchain build-dev --coverage` (SanitizerCoverage LLVM IR compilation peaks at ~5–6 GiB per job).
+- Use `--workers 2 --jobs 1` (optionally under `nice -n 15`) for sustained fuzzing runs on 16 GiB machines to keep peak RAM under ~3 GiB and keep the host responsive.
+
+## Usage Examples
+
+```bash
+# Build and cache a dev Blood compiler (add `--coverage` for SanitizerCoverage `blood-cov`)
+./target/release/bloodsmith toolchain build-dev \
+  --blood-repo /path/to/blood --seed-compiler blood --jobs 1
+./target/release/bloodsmith toolchain status
+
+# Low-footprint resumable multi-weapon marathon
+nice -n 15 ./target/release/bloodsmith marathon \
+  --toolchain ~/.cache/bloodsmith/toolchains/latest.json \
+  --corpus-dir /path/to/blood/examples \
+  --duration 1800 --workers 2 --jobs 1 --round-size 12 --batch 4 \
+  --modes vm,llvm-dev,x64,llvm-ir,wasm32,lint \
+  --native-modes llvm-dev,x64,asan-dev \
+  --inc-every 6 --emi-every 4 --meta-every 3 --conc-every 3 --corpus-every 2 \
+  --out ./runs/marathon-01 --resume
+
+# Dedicated coverage-guided CST corpus hunt
+nice -n 15 ./target/release/bloodsmith hunt-corpus \
+  --toolchain ~/.cache/bloodsmith/toolchains/latest.json \
+  --corpus-dir /path/to/blood/examples \
+  --seed-from-synth 48 --duration 1800 --workers 2 --jobs 1 \
+  --modes vm,llvm-dev,x64,llvm-ir,wasm32,lint \
+  --out ./runs/corpus-01 --resume
 ```
 
 ## Upstream Issues Discovered
 
 - [anomalyco/blood#12378](https://github.com/anomalyco/blood/issues/12378) — Mixed-case Linux vendor triple (`x86_64-openEuler-linux-gnu`) breaks `--asan`/`--ubsan`/`--tsan`/`--pgo=generate` and is rejected by `--target`
-- [anomalyco/blood#12600](https://github.com/anomalyco/blood/issues/12600) — `blood check` memory and time blow up as $O(D^2 \cdot E^2)$ for `defer`/`errdefer` with explicit `return`, `fail`, or `break` exits (2.17 GiB RSS at 288 LOC vs. 59 MiB for `defer + ?`)
-
-## Usage
-
-```bash
-# Build & verify (0 warnings under clippy -D warnings, 107/107 tests)
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo build --release
-
-# 0. Build fast dev Blood + LLVM SanitizerCoverage-instrumented `blood-cov` on disk
-./target/release/bloodsmith toolchain build-dev \
-  --blood-repo /path/to/blood --seed-compiler blood --jobs 2
-./target/release/bloodsmith toolchain build-dev \
-  --blood-repo /path/to/blood --seed-compiler blood --jobs 2 --coverage
-./target/release/bloodsmith toolchain status
-
-# 1. Coverage-guided evolutionary `tree-sitter-blood` real-corpus AST hunt
-./target/release/bloodsmith hunt-corpus \
-  --toolchain ~/.cache/bloodsmith/toolchains/latest.json \
-  --corpus-dir /path/to/blood/examples,/path/to/blood/apps \
-  --seed-from-synth 16 --duration 600 --workers 4 \
-  --modes vm,llvm-dev,x64,llvm-ir,wasm32,lint \
-  --out ./runs/corpus-01 --resume
-
-# 2. Unified coverage-guided + UCB1-scheduled 6-weapon marathon
-./target/release/bloodsmith marathon \
-  --toolchain ~/.cache/bloodsmith/toolchains/latest.json \
-  --corpus-dir /path/to/blood/examples,/path/to/blood/apps \
-  --duration 3600 --workers 4 --batch 8 \
-  --modes vm,llvm-dev,llvm-rel,x64,llvm-ir,lto-thin,lint \
-  --native-modes llvm-dev,llvm-rel,x64,asan-dev,llvm-ir \
-  --meta-modes vm,llvm-ir,wasm32 \
-  --inc-modes vm,llvm-dev,x64 \
-  --out ./runs/marathon-01 --resume
-
-# 3. Generator quality & structural diversity gate
-./target/release/bloodsmith verify-gen \
-  --campaign synth-prover --toolchain ~/.cache/bloodsmith/toolchains/latest.json \
-  --seed 100 --count 32 --workers 4
-
-# 4. Offline 9-pass AST reduction on any dropped BUG-*.json artifact
-./target/release/bloodsmith reduce \
-  --program ./runs/marathon-01/findings/BUG-0001-*.json \
-  --toolchain ~/.cache/bloodsmith/toolchains/latest.json \
-  --modes vm,llvm-dev,llvm-rel,x64 --max-calls 200 --out ./reduced-repro
-```
+- [anomalyco/blood#12600](https://github.com/anomalyco/blood/issues/12600) — `blood check` memory and time blow up as $O(D^2 \cdot E^2)$ for `defer`/`errdefer` with explicit `return`, `fail`, or `break` exits
 
 ## Responsible Disclosure
 
-Any safe-Blood memory safety or ownership soundness bug discovered by BloodSmith MUST be reported privately via [Blood's GitHub Security Advisories](https://github.com/anomalyco/blood/security/advisories/new) and never committed to public repositories before upstream resolution.
+Any safe-Blood memory safety or ownership soundness bug discovered by BloodSmith must be reported privately via [Blood's GitHub Security Advisories](https://github.com/anomalyco/blood/security/advisories/new) and never committed publicly before upstream resolution.

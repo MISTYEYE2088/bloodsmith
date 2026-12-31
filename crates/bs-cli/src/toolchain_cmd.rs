@@ -28,8 +28,8 @@ pub fn resolve_runner_config(
     timeout_sec: u64,
     jobs: usize,
 ) -> Result<RunnerConfig> {
-    let work_root = disk_work_root(args.work_root.as_deref())
-        .context("resolve disk-backed work_root")?;
+    let work_root =
+        disk_work_root(args.work_root.as_deref()).context("resolve disk-backed work_root")?;
     let eff_jobs = jobs.max(1);
 
     let explicit_cov_compiler = if let Some(ref cov_bin) = args.cov_compiler {
@@ -58,7 +58,9 @@ pub fn resolve_runner_config(
         if let Some(ref cc) = args.blood_cc {
             cfg.blood_cc = Some(cc.clone());
         } else if cfg.blood_cc.is_none() {
-            cfg.blood_cc = ensure_asan_clang_wrapper(&default_cache_root()).ok().flatten();
+            cfg.blood_cc = ensure_asan_clang_wrapper(&default_cache_root())
+                .ok()
+                .flatten();
         }
         if explicit_cov_compiler.is_some() {
             cfg.cov_compiler = explicit_cov_compiler;

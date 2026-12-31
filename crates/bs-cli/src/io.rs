@@ -113,8 +113,14 @@ pub struct RunStore {
 }
 
 impl RunStore {
-    /// Open or create a run directory. When `resume == true` and `state.json` exists, restores
-    /// `next_seed`, `seen_fingerprints`, `next_bug_seq`, and cumulative counters seamlessly.
+    /// Open or create a run directory.
+    ///
+    /// When `resume == true` and `state.json` exists:
+    /// - Refuses to resume if `state.json` or `config.json` is corrupt.
+    /// - Verifies that the compiler version and run mode match the checkpoint so stats from
+    ///   incompatible compiler versions or subcommands are never silently mixed.
+    /// - Preserves the original `config.json` intact and records an auditable `resume_session`
+    ///   entry in `events.jsonl`.
     pub fn open(
         root: &Path,
         compiler: &Path,
@@ -129,21 +135,60 @@ impl RunStore {
         let events_path = root.join("events.jsonl");
         let state_path = root.join("state.json");
         let summary_path = root.join("summary.json");
+        let config_path = root.join("config.json");
         let compiler_version = probe_compiler_version(compiler);
+        let resumed_existing = resume && state_path.is_file();
 
-        let state = if resume && state_path.is_file() {
+        let state = if resumed_existing {
             let raw = fs::read_to_string(&state_path)
-                .with_context(|| format!("read {}", state_path.display()))?;
-            let mut st: RunState =
-                serde_json::from_str(&raw).context("parse checkpoint state.json")?;
-            st.compiler = compiler.display().to_string();
-            st.compiler_version = compiler_version;
+                .with_context(|| format!("read checkpoint {}", state_path.display()))?;
+            let mut st: RunState = serde_json::from_str(&raw)
+                .with_context(|| format!("parse corrupt checkpoint {}", state_path.display()))?;
+
+            if !st.compiler_version.is_empty()
+                && st.compiler_version != "unknown"
+                && compiler_version != "unknown"
+                && st.compiler_version != compiler_version
+            {
+                anyhow::bail!(
+                    "cannot resume {}: checkpoint compiler_version '{}' differs from current '{}' (use a fresh --out directory for a new compiler version)",
+                    root.display(),
+                    st.compiler_version,
+                    compiler_version
+                );
+            }
+
+            if config_path.is_file() {
+                let raw_cfg = fs::read_to_string(&config_path)
+                    .with_context(|| format!("read existing config {}", config_path.display()))?;
+                let existing_cfg: serde_json::Value = serde_json::from_str(&raw_cfg)
+                    .with_context(|| format!("parse corrupt config {}", config_path.display()))?;
+                let prev_mode = existing_cfg.get("mode").and_then(|v| v.as_str());
+                let cur_mode = config_json.get("mode").and_then(|v| v.as_str());
+                if let (Some(pm), Some(cm)) = (prev_mode, cur_mode) {
+                    if pm != cm {
+                        anyhow::bail!(
+                            "cannot resume {}: existing config mode '{}' differs from current mode '{}'",
+                            root.display(),
+                            pm,
+                            cm
+                        );
+                    }
+                }
+            }
+
+            if st.compiler.is_empty() {
+                st.compiler = compiler.display().to_string();
+            }
+            if st.compiler_version.is_empty() || st.compiler_version == "unknown" {
+                st.compiler_version = compiler_version.clone();
+            }
             st
         } else {
             let now = now_unix_sec();
             RunState {
                 compiler: compiler.display().to_string(),
-                compiler_version,
+                compiler_version: compiler_version.clone(),
                 started_unix_sec: now,
                 updated_unix_sec: now,
                 next_seed: initial_seed,
@@ -152,7 +197,9 @@ impl RunStore {
             }
         };
 
-        atomic_write_json(&root.join("config.json"), &config_json)?;
+        if !resumed_existing || !config_path.is_file() {
+            atomic_write_json(&config_path, &config_json)?;
+        }
 
         let store = Self {
             root: root.to_path_buf(),
@@ -162,6 +209,16 @@ impl RunStore {
             summary_path,
             state,
         };
+        if resumed_existing {
+            store.append_event(&serde_json::json!({
+                "event": "resume_session",
+                "ts": now_unix_sec(),
+                "compiler": compiler.display().to_string(),
+                "compiler_version": compiler_version,
+                "next_seed": store.state.next_seed,
+                "config": config_json,
+            }))?;
+        }
         store.save_checkpoint(0)?;
         Ok(store)
     }
@@ -228,7 +285,9 @@ impl RunStore {
 
         // Build self-contained single-file Blood repro with full metadata header comments.
         let mut header = String::new();
-        header.push_str("// =========================================================================\n");
+        header.push_str(
+            "// =========================================================================\n",
+        );
         header.push_str(&format!("// BloodSmith Finding: {bug_id}\n"));
         header.push_str(&format!("// Campaign:    {campaign}\n"));
         header.push_str(&format!("// Seed:        {seed}\n"));
@@ -248,7 +307,9 @@ impl RunStore {
         for (m, o) in sorted_modes {
             header.push_str(&format!("// Outcome[{m}]: {o}\n"));
         }
-        header.push_str("// =========================================================================\n\n");
+        header.push_str(
+            "// =========================================================================\n\n",
+        );
         header.push_str(source);
 
         atomic_write_bytes(&blood_path, header.as_bytes())?;
@@ -327,8 +388,12 @@ impl RunStore {
 
         let mut md = String::new();
         md.push_str(&format!("# BloodSmith Incremental Finding `{bug_id}`\n\n"));
-        md.push_str(&format!("- **Seed**: `{seed}` (step `{step_idx}`: `{step_label}`)\n"));
-        md.push_str(&format!("- **Channel / Mode**: `{channel}` / `{mode_name}`\n"));
+        md.push_str(&format!(
+            "- **Seed**: `{seed}` (step `{step_idx}`: `{step_label}`)\n"
+        ));
+        md.push_str(&format!(
+            "- **Channel / Mode**: `{channel}` / `{mode_name}`\n"
+        ));
         md.push_str(&format!("- **Fingerprint**: `{fingerprint}`\n"));
         md.push_str(&format!(
             "- **Compiler**: `{}` (`{}`)\n",
@@ -382,7 +447,11 @@ impl RunStore {
             kind: kind.clone(),
             fingerprint: fingerprint.to_string(),
             signature: sig.clone(),
-            tags: vec![channel.to_string(), mode_name.to_string(), step_label.to_string()],
+            tags: vec![
+                channel.to_string(),
+                mode_name.to_string(),
+                step_label.to_string(),
+            ],
             outcomes,
             original_lines: full_scen.steps.len(),
             reduced_lines: min_scen.steps.len(),
@@ -473,7 +542,10 @@ pub fn fingerprint_finding(kind: &FindingKind, sig: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(format!("{kind:?}|{sig}").as_bytes());
     let digest = hasher.finalize();
-    format!("{:016x}", u64::from_be_bytes(digest[..8].try_into().unwrap()))
+    format!(
+        "{:016x}",
+        u64::from_be_bytes(digest[..8].try_into().unwrap())
+    )
 }
 
 pub fn sanitize_token(s: &str) -> String {
@@ -529,10 +601,7 @@ pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
                 .with_context(|| format!("create parent dir {}", parent.display()))?;
         }
     }
-    let tmp = path.with_extension(format!(
-        "tmp.{}",
-        std::process::id()
-    ));
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     fs::write(&tmp, bytes).with_context(|| format!("write temp {}", tmp.display()))?;
     fs::rename(&tmp, path)
         .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
@@ -613,5 +682,127 @@ mod tests {
                 &["csmith-ast".into()],
             )
             .is_none());
+    }
+
+    #[test]
+    fn resume_preserves_original_config_and_rejects_mode_or_version_mismatch_or_corruption() {
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("run_env");
+        let orig_cfg = serde_json::json!({
+            "mode": "marathon",
+            "round_size": 16,
+        });
+        let mut store =
+            RunStore::open(&out, Path::new("blood"), 10, false, orig_cfg.clone()).unwrap();
+        store.state.compiler_version = "blood 0.0.28 (#aaaa)".to_string();
+        store.save_checkpoint(0).unwrap();
+
+        // Resuming with a different mode MUST error without clobbering config.json.
+        let err_mode = RunStore::open(
+            &out,
+            Path::new("blood"),
+            10,
+            true,
+            serde_json::json!({ "mode": "hunt-corpus", "round_size": 99 }),
+        );
+        assert!(err_mode.is_err(), "mode mismatch on resume must fail");
+        let saved_cfg: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(out.join("config.json")).unwrap()).unwrap();
+        assert_eq!(
+            saved_cfg, orig_cfg,
+            "config.json must stay immutable on failed resume"
+        );
+
+        // Resuming with matching mode preserves original config.json and logs resume_session.
+        let _ok = RunStore::open(
+            &out,
+            Path::new("/nonexistent/blood_probe_unknown"),
+            10,
+            true,
+            serde_json::json!({ "mode": "marathon", "round_size": 32 }),
+        )
+        .unwrap();
+        let saved_cfg2: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(out.join("config.json")).unwrap()).unwrap();
+        assert_eq!(
+            saved_cfg2, orig_cfg,
+            "original config.json must remain untouched across --resume"
+        );
+        let events = fs::read_to_string(out.join("events.jsonl")).unwrap();
+        assert!(events.contains("\"event\":\"resume_session\""));
+
+        // Corrupt state.json MUST error and MUST NOT be overwritten with empty defaults.
+        let corrupt = "{not-valid-json";
+        fs::write(out.join("state.json"), corrupt).unwrap();
+        let err_corrupt = RunStore::open(&out, Path::new("blood"), 10, true, orig_cfg);
+        assert!(
+            err_corrupt.is_err(),
+            "corrupt state.json must fail on resume"
+        );
+        assert_eq!(
+            fs::read_to_string(out.join("state.json")).unwrap(),
+            corrupt,
+            "corrupt state.json must not be clobbered"
+        );
+    }
+
+    #[test]
+    fn mid_chunk_finding_drop_keeps_next_seed_watermark_consistent() {
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("run_watermark");
+        let mut store = RunStore::open(
+            &out,
+            Path::new("blood"),
+            100,
+            false,
+            serde_json::json!({"mode": "hunt"}),
+        )
+        .unwrap();
+
+        // Simulate a chunk [100..108) producing 2 findings where process crashes after finding #1
+        // before committing `chunk_next_seed = 108`.
+        let (bug1, fp1) = store
+            .register_hit_fingerprint("synth-full", &FindingKind::CompilerCrash, "sig_one", &[])
+            .unwrap();
+        store
+            .drop_blood_finding(
+                &bug1,
+                &fp1,
+                101,
+                "synth-full",
+                FindingKind::CompilerCrash,
+                "sig_one",
+                &[],
+                &HashMap::new(),
+                "pub fn main() -> u8 { 0u8 }\n",
+                None,
+                None,
+                1,
+                1,
+                None,
+            )
+            .unwrap();
+
+        // Crash before advancing next_seed -> resume must start from 100, deduplicate sig_one,
+        // and still capture sig_two!
+        let mut resumed = RunStore::open(
+            &out,
+            Path::new("blood"),
+            1,
+            true,
+            serde_json::json!({"mode": "hunt"}),
+        )
+        .unwrap();
+        assert_eq!(resumed.state.next_seed, 100);
+        assert!(
+            resumed
+                .register_hit_fingerprint("synth-full", &FindingKind::CompilerCrash, "sig_one", &[])
+                .is_none(),
+            "already-dropped finding #1 must be deduplicated on replay"
+        );
+        let (bug2, _fp2) = resumed
+            .register_hit_fingerprint("synth-full", &FindingKind::CompilerCrash, "sig_two", &[])
+            .expect("finding #2 in replayed chunk must not be lost");
+        assert_eq!(bug2, "BUG-0002");
     }
 }

@@ -277,18 +277,18 @@ impl Ty {
                 .get(*id)
                 .map(|r| r.base_ty.is_copy())
                 .unwrap_or(true),
-            Self::Vec(_) | Self::Box(_) | Self::Inferred | Self::TypeParam(_) | Self::ClosureTy(_, _) => false,
+            Self::Vec(_)
+            | Self::Box(_)
+            | Self::Inferred
+            | Self::TypeParam(_)
+            | Self::ClosureTy(_, _) => false,
             Self::View(_) | Self::Slice(_) => true, // views copy the borrow handle
             Self::Option(inner) => inner.is_copy(tt),
             Self::Array(inner, _) => inner.is_copy(tt),
             Self::Tuple(elems) => elems.iter().all(|t| t.is_copy(tt)),
             Self::GenericStruct(id, args) => {
                 args.iter().all(|t| t.is_copy(tt))
-                    && tt
-                        .structs
-                        .get(*id)
-                        .map(|s| s.derive_copy)
-                        .unwrap_or(false)
+                    && tt.structs.get(*id).map(|s| s.derive_copy).unwrap_or(false)
             }
             Self::GenericEnum(id, args) => {
                 args.iter().all(|t| t.is_copy(tt))
@@ -327,7 +327,9 @@ impl Ty {
             Self::Struct(id) => tt
                 .structs
                 .get(*id)
-                .map(|s| s.type_params.is_empty() && s.fields.iter().all(|f| f.ty.is_const_safe(tt)))
+                .map(|s| {
+                    s.type_params.is_empty() && s.fields.iter().all(|f| f.ty.is_const_safe(tt))
+                })
                 .unwrap_or(false),
             Self::Enum(id) => tt
                 .enums
@@ -371,8 +373,14 @@ impl Ty {
             Self::Array(inner, len) => inner.approx_bytes(tt).saturating_mul(*len),
             Self::Tuple(elems) => elems.iter().map(|t| t.approx_bytes(tt)).sum(),
             Self::Option(inner) => inner.approx_bytes(tt) + 8,
-            Self::GenericStruct(_, args) => args.iter().map(|t| t.approx_bytes(tt)).sum::<usize>().max(8),
-            Self::GenericEnum(_, args) => args.iter().map(|t| t.approx_bytes(tt)).max().unwrap_or(0) + 8,
+            Self::GenericStruct(_, args) => args
+                .iter()
+                .map(|t| t.approx_bytes(tt))
+                .sum::<usize>()
+                .max(8),
+            Self::GenericEnum(_, args) => {
+                args.iter().map(|t| t.approx_bytes(tt)).max().unwrap_or(0) + 8
+            }
             Self::Struct(id) => tt
                 .structs
                 .get(*id)
@@ -385,7 +393,12 @@ impl Ty {
                     let max_v = e
                         .variants
                         .iter()
-                        .map(|v| v.fields.iter().map(|f| f.ty.approx_bytes(tt)).sum::<usize>())
+                        .map(|v| {
+                            v.fields
+                                .iter()
+                                .map(|f| f.ty.approx_bytes(tt))
+                                .sum::<usize>()
+                        })
                         .max()
                         .unwrap_or(0);
                     max_v + 8
@@ -636,10 +649,20 @@ impl TypeTable {
     }
 
     /// Collect all user struct & enum IDs referenced by `ty` (for dead-type elimination in reducer).
-    pub fn collect_referenced_types(&self, ty: &Ty, structs: &mut BTreeSet<StructId>, enums: &mut BTreeSet<EnumId>) {
+    pub fn collect_referenced_types(
+        &self,
+        ty: &Ty,
+        structs: &mut BTreeSet<StructId>,
+        enums: &mut BTreeSet<EnumId>,
+    ) {
         match ty {
             Ty::Prim(_) | Ty::Simd(_, _) | Ty::Inferred | Ty::Refined(_) | Ty::TypeParam(_) => {}
-            Ty::Option(t) | Ty::Vec(t) | Ty::View(t) | Ty::Slice(t) | Ty::Box(t) | Ty::Array(t, _) => {
+            Ty::Option(t)
+            | Ty::Vec(t)
+            | Ty::View(t)
+            | Ty::Slice(t)
+            | Ty::Box(t)
+            | Ty::Array(t, _) => {
                 self.collect_referenced_types(t, structs, enums);
             }
             Ty::Tuple(ts) => {

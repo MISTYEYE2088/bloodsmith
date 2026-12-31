@@ -89,8 +89,12 @@ pub(crate) fn ensure_asan_clang_wrapper_for_triple(
         return Ok(Some(wrapper_path));
     }
 
-    atomic_write_file(&wrapper_path, script.as_bytes(), Some(0o755))
-        .with_context(|| format!("failed to install clang wrapper at {}", wrapper_path.display()))?;
+    atomic_write_file(&wrapper_path, script.as_bytes(), Some(0o755)).with_context(|| {
+        format!(
+            "failed to install clang wrapper at {}",
+            wrapper_path.display()
+        )
+    })?;
 
     Ok(Some(wrapper_path))
 }

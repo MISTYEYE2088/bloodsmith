@@ -38,11 +38,10 @@ pub fn reduce_inc_scenario(
     let target = &scenario.steps[target_idx];
     let cold_outcome = eval_cold_step(runner, target, mode, use_dev_run)?;
 
-    let reduced_steps =
-        reduce_inc_steps_with_oracle(&scenario.steps, target_idx, |cand_steps| {
-            let warm_outcome = eval_warm_steps(runner, cand_steps, mode, use_dev_run)?;
-            Ok(is_inc_repro(&cold_outcome, &warm_outcome))
-        })?;
+    let reduced_steps = reduce_inc_steps_with_oracle(&scenario.steps, target_idx, |cand_steps| {
+        let warm_outcome = eval_warm_steps(runner, cand_steps, mode, use_dev_run)?;
+        Ok(is_inc_repro(&cold_outcome, &warm_outcome))
+    })?;
 
     let orig_len = target_idx + 1;
     let summary = if reduced_steps.len() < orig_len {
@@ -240,11 +239,14 @@ mod tests {
             mk_step("target"),
         ];
         // Bug genuinely requires `s1`, `s3`, and `target` in order.
-        let reduced = reduce_inc_steps_with_oracle(&steps, 5, |cand| {
-            let labels: Vec<&str> = cand.iter().map(|s| s.label.as_str()).collect();
-            Ok(labels.contains(&"s1") && labels.contains(&"s3") && labels.last() == Some(&"target"))
-        })
-        .unwrap();
+        let reduced =
+            reduce_inc_steps_with_oracle(&steps, 5, |cand| {
+                let labels: Vec<&str> = cand.iter().map(|s| s.label.as_str()).collect();
+                Ok(labels.contains(&"s1")
+                    && labels.contains(&"s3")
+                    && labels.last() == Some(&"target"))
+            })
+            .unwrap();
 
         let out_labels: Vec<&str> = reduced.iter().map(|s| s.label.as_str()).collect();
         assert_eq!(out_labels, vec!["s1", "s3", "target"]);

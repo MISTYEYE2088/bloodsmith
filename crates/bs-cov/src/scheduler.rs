@@ -303,8 +303,7 @@ impl CorpusQueue {
         };
 
         let rarity_factor = 1.0 + 4.0 * live_rarity.ln_1p();
-        let size_factor =
-            (1.6 / (1.0 + (entry.source_len as f64 / 4096.0).sqrt())).clamp(0.5, 1.6);
+        let size_factor = (1.6 / (1.0 + (entry.source_len as f64 / 4096.0).sqrt())).clamp(0.5, 1.6);
         let speed_factor =
             (1.6 / (1.0 + (entry.exec_us.max(1) as f64 / 50_000.0).sqrt())).clamp(0.5, 1.6);
         let favored_factor = if self.is_favored(entry.id) { 2.0 } else { 1.0 };
@@ -481,10 +480,9 @@ impl CampaignPowerSchedule {
         rare_edges: u32,
         findings: u32,
     ) {
-        let wave_yield = (f64::from(new_edges)
-            + 0.10 * f64::from(rare_edges)
-            + 50.0 * f64::from(findings))
-            / (execs.max(1) as f64);
+        let wave_yield =
+            (f64::from(new_edges) + 0.10 * f64::from(rare_edges) + 50.0 * f64::from(findings))
+                / (execs.max(1) as f64);
 
         let arm = self
             .arms
@@ -870,9 +868,7 @@ mod tests {
         );
         assert!((0.5..=2.5).contains(&productive_mult));
         assert!((0.5..=2.5).contains(&stagnant_mult));
-        assert!(
-            sched.wave_budget("coverage_mutator", 100) > sched.wave_budget("random_gen", 100)
-        );
+        assert!(sched.wave_budget("coverage_mutator", 100) > sched.wave_budget("random_gen", 100));
 
         // Extreme finding burst + extra stagnant arms must still clamp strictly to [0.5, 2.5].
         sched.record_wave("jackpot_arm", 10, 50, 50, 10);

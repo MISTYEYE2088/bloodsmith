@@ -6,8 +6,8 @@
 
 use bs_ast::{
     Block, CallArg, ConstDecl, EnumDef, EnumId, Expr, FieldDef, FnDecl, ImplDef, ImplMethodDef,
-    LayerDef, LayerOp, MatchArm, Param, Pattern, Place, Program, RefinedDef, RefinedId,
-    ServiceDef, ServiceOp, Stmt, StructDef, StructId, TraitDef, TraitMethodDef, Ty, VariantDef,
+    LayerDef, LayerOp, MatchArm, Param, Pattern, Place, Program, RefinedDef, RefinedId, ServiceDef,
+    ServiceOp, Stmt, StructDef, StructId, TraitDef, TraitMethodDef, Ty, VariantDef,
 };
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
@@ -658,8 +658,7 @@ fn remap_impl_method(m: &mut ImplMethodDef, remap: &TypeRemap) -> bool {
 }
 
 pub fn remap_impl(im: &mut ImplDef, remap: &TypeRemap) -> bool {
-    remap_ty(&mut im.target_ty, remap)
-        && im.methods.iter_mut().all(|m| remap_impl_method(m, remap))
+    remap_ty(&mut im.target_ty, remap) && im.methods.iter_mut().all(|m| remap_impl_method(m, remap))
 }
 
 fn remap_service_op(op: &mut ServiceOp, remap: &TypeRemap) -> bool {
@@ -823,9 +822,7 @@ pub fn remap_expr(e: &mut Expr, remap: &TypeRemap) -> bool {
         }
         Expr::GenericCall {
             type_args, args, ..
-        } => {
-            type_args.iter_mut().all(|t| remap_ty(t, remap)) && remap_call_args(args, remap)
-        }
+        } => type_args.iter_mut().all(|t| remap_ty(t, remap)) && remap_call_args(args, remap),
         Expr::AssocCall {
             ty,
             type_args,
@@ -911,8 +908,7 @@ pub fn remap_expr(e: &mut Expr, remap: &TypeRemap) -> bool {
             try_blk,
             catch_arms,
         } => {
-            remap_block(try_blk, remap)
-                && catch_arms.iter_mut().all(|a| remap_match_arm(a, remap))
+            remap_block(try_blk, remap) && catch_arms.iter_mut().all(|a| remap_match_arm(a, remap))
         }
         Expr::StrSliceView { base, lo, hi } => {
             remap_expr(base, remap) && remap_expr(lo, remap) && remap_expr(hi, remap)
@@ -974,7 +970,11 @@ pub fn prune_and_remap_types(
         .refined
         .iter_mut()
         .all(|r| remap_refined(r, &remap))
-        && out.types.structs.iter_mut().all(|s| remap_struct(s, &remap))
+        && out
+            .types
+            .structs
+            .iter_mut()
+            .all(|s| remap_struct(s, &remap))
         && out.types.enums.iter_mut().all(|e| remap_enum(e, &remap))
         && out.types.traits.iter_mut().all(|t| remap_trait(t, &remap))
         && out.types.impls.iter_mut().all(|i| remap_impl(i, &remap))
@@ -1011,9 +1011,7 @@ pub fn prune_unused_types(prog: &Program) -> Program {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bs_ast::{
-        AssignOp, BinOp, FnAttrs, Literal, ParamMode, PrimTy, TypeTable, VariantDef,
-    };
+    use bs_ast::{AssignOp, BinOp, FnAttrs, Literal, ParamMode, PrimTy, TypeTable, VariantDef};
 
     #[test]
     fn remaps_structs_enums_refined_across_all_ast_nodes() {
@@ -1387,7 +1385,12 @@ mod tests {
         };
 
         let pruned = prune_unused_types(&prog);
-        let names: Vec<&str> = pruned.types.structs.iter().map(|s| s.name.as_str()).collect();
+        let names: Vec<&str> = pruned
+            .types
+            .structs
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
         assert_eq!(names, vec!["Node", "Boxed"]);
         assert_eq!(pruned.types.structs[0].id, 0);
         assert_eq!(pruned.types.structs[1].id, 1);

@@ -163,7 +163,8 @@ where
                 break;
             }
             if n == 1 {
-                let candidate = remove_spans(&self.current, &[(items[0].start_byte, items[0].end_byte)]);
+                let candidate =
+                    remove_spans(&self.current, &[(items[0].start_byte, items[0].end_byte)]);
                 if self.try_candidate(candidate, true)? {
                     any_reduced = true;
                 }
@@ -432,9 +433,7 @@ where
                 }
                 match node.kind() {
                     "if_expr" => {
-                        let in_stmt_pos = node
-                            .parent()
-                            .is_some_and(|p| p.kind() == "statement");
+                        let in_stmt_pos = node.parent().is_some_and(|p| p.kind() == "statement");
                         let mut opts = Vec::new();
                         if let Some(then_blk) = node.child_by_field_name("then") {
                             push_block_simplifications(&parsed, then_blk, in_stmt_pos, &mut opts);

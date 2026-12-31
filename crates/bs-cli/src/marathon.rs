@@ -17,7 +17,7 @@ use crate::hunt_cmd::{run_emi_wave, run_hunt_wave, run_inc_wave, WaveMetrics};
 use crate::io::{atomic_write_json, RunStore};
 use crate::meta_cmd::run_meta_wave;
 use crate::toolchain_cmd::resolve_runner_config;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bs_corpus::DonorPool;
 use bs_cov::{
     CampaignPowerSchedule, CorpusQueue, CoverageDelta, GlobalCoverage, DEFAULT_MAX_ENTRIES,
@@ -86,8 +86,7 @@ impl ResolvedMarathonConfig {
         let compiler = if args.tc.compiler != Path::new("blood") {
             args.tc.compiler.clone()
         } else {
-            file.compiler
-                .unwrap_or_else(|| PathBuf::from("blood"))
+            file.compiler.unwrap_or_else(|| PathBuf::from("blood"))
         };
         let tc = ToolchainArgs {
             compiler,
@@ -191,7 +190,10 @@ impl ResolvedMarathonConfig {
             adaptive_energy,
             timeout: args.timeout.or(file.timeout).unwrap_or(20).max(1),
             jobs: args.jobs.or(file.jobs).unwrap_or(2).max(1),
-            max_reduce_calls: args.max_reduce_calls.or(file.max_reduce_calls).unwrap_or(80),
+            max_reduce_calls: args
+                .max_reduce_calls
+                .or(file.max_reduce_calls)
+                .unwrap_or(80),
             no_reduce: args.no_reduce || file.no_reduce.unwrap_or(false),
             out: args
                 .out
@@ -238,30 +240,44 @@ impl ResolvedMarathonConfig {
     }
 }
 
-fn load_or_init_power_schedule(path: &Path, resume: bool) -> CampaignPowerSchedule {
+fn load_or_init_power_schedule(path: &Path, resume: bool) -> Result<CampaignPowerSchedule> {
     if resume && path.is_file() {
-        fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<CampaignPowerSchedule>(&bytes).ok())
-            .unwrap_or_default()
+        let bytes = fs::read(path)
+            .with_context(|| format!("read power schedule checkpoint {}", path.display()))?;
+        serde_json::from_slice::<CampaignPowerSchedule>(&bytes).with_context(|| {
+            format!(
+                "parse corrupt power schedule checkpoint {} (refusing to overwrite)",
+                path.display()
+            )
+        })
     } else {
-        CampaignPowerSchedule::default()
+        Ok(CampaignPowerSchedule::default())
     }
 }
 
-fn load_or_init_global_cov(path: &Path, resume: bool) -> GlobalCoverage {
+fn load_or_init_global_cov(path: &Path, resume: bool) -> Result<GlobalCoverage> {
     if resume && path.is_file() {
-        GlobalCoverage::load_binary(path).unwrap_or_else(|_| GlobalCoverage::new())
+        GlobalCoverage::load_binary(path).with_context(|| {
+            format!(
+                "load corrupt coverage checkpoint {} (refusing to overwrite)",
+                path.display()
+            )
+        })
     } else {
-        GlobalCoverage::new()
+        Ok(GlobalCoverage::new())
     }
 }
 
-fn load_or_init_corpus_queue(path: &Path, resume: bool) -> CorpusQueue {
+fn load_or_init_corpus_queue(path: &Path, resume: bool) -> Result<CorpusQueue> {
     if resume && path.is_file() {
-        CorpusQueue::load_json(path).unwrap_or_else(|_| CorpusQueue::new(DEFAULT_MAX_ENTRIES))
+        CorpusQueue::load_json(path).with_context(|| {
+            format!(
+                "load corrupt corpus queue checkpoint {} (refusing to overwrite)",
+                path.display()
+            )
+        })
     } else {
-        CorpusQueue::new(DEFAULT_MAX_ENTRIES)
+        Ok(CorpusQueue::new(DEFAULT_MAX_ENTRIES))
     }
 }
 
@@ -272,7 +288,10 @@ fn save_marathon_cov_checkpoints(
     corpus_queue: &CorpusQueue,
 ) -> Result<()> {
     global_cov.save_binary(&out_dir.join("coverage_state.bin"))?;
-    atomic_write_json(&out_dir.join("coverage_summary.json"), &global_cov.summary())?;
+    atomic_write_json(
+        &out_dir.join("coverage_summary.json"),
+        &global_cov.summary(),
+    )?;
     atomic_write_json(&out_dir.join("power_schedule.json"), power_schedule)?;
     corpus_queue.save_json(&out_dir.join("corpus_queue.json"))?;
     Ok(())
@@ -380,12 +399,11 @@ pub fn run_marathon(args: MarathonArgs) -> Result<()> {
         cfg.to_config_json(),
     )?;
 
-    let mut global_cov =
-        load_or_init_global_cov(&cfg.out.join("coverage_state.bin"), cfg.resume);
+    let mut global_cov = load_or_init_global_cov(&cfg.out.join("coverage_state.bin"), cfg.resume)?;
     let mut power_schedule =
-        load_or_init_power_schedule(&cfg.out.join("power_schedule.json"), cfg.resume);
+        load_or_init_power_schedule(&cfg.out.join("power_schedule.json"), cfg.resume)?;
     let mut corpus_queue =
-        load_or_init_corpus_queue(&cfg.out.join("corpus_queue.json"), cfg.resume);
+        load_or_init_corpus_queue(&cfg.out.join("corpus_queue.json"), cfg.resume)?;
     let mut donor_pool = DonorPool::new();
     if !corpus_queue.is_empty() {
         ingest_queue_into_donors(&corpus_queue, &mut donor_pool, 256);
@@ -413,7 +431,10 @@ pub fn run_marathon(args: MarathonArgs) -> Result<()> {
         let blowup_dir = cfg.out.join("blowup");
         let already_ran = cfg.resume && blowup_dir.join("summary.json").is_file();
         if !already_ran {
-            eprintln!("[marathon] running initial complexity blowup scan -> {}", blowup_dir.display());
+            eprintln!(
+                "[marathon] running initial complexity blowup scan -> {}",
+                blowup_dir.display()
+            );
             let mut bcfg = runner_cfg.clone();
             bcfg.timeout_sec = bcfg.timeout_sec.max(30);
             let reports = blowup::run_hunt_blowup(bcfg, None, false, 2048, 15_000, blowup_dir)?;
@@ -560,9 +581,7 @@ pub fn run_marathon(args: MarathonArgs) -> Result<()> {
         }
 
         // 3. Periodic Profiled EMI wave on unified `synth`.
-        if cfg.emi_every > 0
-            && round.is_multiple_of(cfg.emi_every)
-            && budget_active(session_seeds)
+        if cfg.emi_every > 0 && round.is_multiple_of(cfg.emi_every) && budget_active(session_seeds)
         {
             let base = (cfg.round_size / 4).max(4);
             let n_emi =
@@ -638,9 +657,7 @@ pub fn run_marathon(args: MarathonArgs) -> Result<()> {
         }
 
         // 5. Periodic 4-file AST incremental warm-vs-cold wave.
-        if cfg.inc_every > 0
-            && round.is_multiple_of(cfg.inc_every)
-            && budget_active(session_seeds)
+        if cfg.inc_every > 0 && round.is_multiple_of(cfg.inc_every) && budget_active(session_seeds)
         {
             let base = (cfg.round_size / 8).max(2);
             let n_inc =
@@ -685,10 +702,9 @@ pub fn run_marathon(args: MarathonArgs) -> Result<()> {
             let n_corpus = scale_budget(&power_schedule, "corpus-ast", base)
                 .min(remaining_budget(session_seeds));
             let seed0 = store.state.next_seed;
-            let remaining_wall = cfg.duration_sec.map(|d| {
-                d.saturating_sub(session_start.elapsed().as_secs())
-                    .max(1)
-            });
+            let remaining_wall = cfg
+                .duration_sec
+                .map(|d| d.saturating_sub(session_start.elapsed().as_secs()).max(1));
             eprintln!(
                 "[marathon] round={round} wave=corpus-ast seed={seed0} budget={n_corpus} queue={}",
                 corpus_queue.len()
@@ -904,5 +920,44 @@ mod tests {
         assert_eq!(cfg.corpus_max_files, 96);
         assert!(cfg.run_blowup);
         assert_eq!(cfg.out, PathBuf::from("/from/json/out"));
+    }
+
+    #[test]
+    fn corrupt_marathon_checkpoints_error_instead_of_silently_resetting() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cov_path = tmp.path().join("coverage_state.bin");
+        let sched_path = tmp.path().join("power_schedule.json");
+        let queue_path = tmp.path().join("corpus_queue.json");
+
+        fs::write(&cov_path, b"BADMAGIC123456").unwrap();
+        fs::write(&sched_path, "{corrupt json").unwrap();
+        fs::write(&queue_path, "{corrupt queue").unwrap();
+
+        assert!(load_or_init_global_cov(&cov_path, true).is_err());
+        assert!(load_or_init_power_schedule(&sched_path, true).is_err());
+        assert!(load_or_init_corpus_queue(&queue_path, true).is_err());
+
+        // Verify none of the corrupt files were modified or clobbered.
+        assert_eq!(fs::read(&cov_path).unwrap(), b"BADMAGIC123456");
+        assert_eq!(fs::read_to_string(&sched_path).unwrap(), "{corrupt json");
+        assert_eq!(fs::read_to_string(&queue_path).unwrap(), "{corrupt queue");
+
+        // Fresh (non-resume) mode still initializes clean defaults.
+        assert_eq!(
+            load_or_init_global_cov(&cov_path, false)
+                .unwrap()
+                .summary()
+                .total_edges,
+            0
+        );
+        assert_eq!(
+            load_or_init_power_schedule(&sched_path, false)
+                .unwrap()
+                .total_pulls,
+            0
+        );
+        assert!(load_or_init_corpus_queue(&queue_path, false)
+            .unwrap()
+            .is_empty());
     }
 }

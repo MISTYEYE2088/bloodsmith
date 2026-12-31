@@ -49,8 +49,7 @@ mod tests {
         }
         fs::write(path, body).expect("write script");
         #[cfg(unix)]
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755))
-            .expect("chmod script 0755");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod script 0755");
     }
 
     #[test]
@@ -164,10 +163,7 @@ echo "blood 0.0.27-legacy (store=$BLOOD_STD_STORE)"
         let installer_std = installer_dir.join("std-store");
         fs::create_dir_all(&installer_std).expect("create installer std-store");
         let nested_blood = installer_dir.join("bin").join("blood");
-        write_executable_script(
-            &nested_blood,
-            "#!/bin/sh\necho 'blood 0.0.27-installer'\n",
-        );
+        write_executable_script(&nested_blood, "#!/bin/sh\necho 'blood 0.0.27-installer'\n");
 
         let installer_manifest = load_manifest(&installer_dir).expect("load installer dir");
         assert_eq!(installer_manifest.compiler_bin, nested_blood);
@@ -247,11 +243,17 @@ echo "blood 0.0.27-legacy (store=$BLOOD_STD_STORE)"
             PathBuf::from("/home/alice/.cache/bloodsmith")
         );
         assert_eq!(
-            resolve_cache_base_from(Some(OsStr::new("/tmp/ephemeral")), Some(Path::new("/srv/ws"))),
+            resolve_cache_base_from(
+                Some(OsStr::new("/tmp/ephemeral")),
+                Some(Path::new("/srv/ws"))
+            ),
             PathBuf::from("/srv/ws/.cache/bloodsmith")
         );
         assert_eq!(
-            resolve_cache_base_from(Some(OsStr::new("/tmp/ephemeral")), Some(Path::new("/tmp/ws"))),
+            resolve_cache_base_from(
+                Some(OsStr::new("/tmp/ephemeral")),
+                Some(Path::new("/tmp/ws"))
+            ),
             PathBuf::from("/var/tmp/bloodsmith")
         );
         assert_eq!(
@@ -290,12 +292,10 @@ echo "blood 0.0.27-legacy (store=$BLOOD_STD_STORE)"
         assert!(!cache_root.join("wrappers/bloodsmith-clang").exists());
 
         // Mixed-case openEuler vendor creates executable wrapper.
-        let wrapper = ensure_asan_clang_wrapper_for_triple(
-            &cache_root,
-            "x86_64-openEuler-linux-gnu",
-        )
-        .expect("mixed-case triple wrapper")
-        .expect("expected Some wrapper path");
+        let wrapper =
+            ensure_asan_clang_wrapper_for_triple(&cache_root, "x86_64-openEuler-linux-gnu")
+                .expect("mixed-case triple wrapper")
+                .expect("expected Some wrapper path");
         assert_eq!(wrapper, cache_root.join("wrappers/bloodsmith-clang"));
         assert!(is_executable_file(&wrapper));
 
@@ -309,12 +309,10 @@ echo "blood 0.0.27-legacy (store=$BLOOD_STD_STORE)"
         }
 
         // Idempotent second call returns identical path cleanly.
-        let wrapper_again = ensure_asan_clang_wrapper_for_triple(
-            &cache_root,
-            "x86_64-openEuler-linux-gnu",
-        )
-        .expect("second call")
-        .expect("wrapper path");
+        let wrapper_again =
+            ensure_asan_clang_wrapper_for_triple(&cache_root, "x86_64-openEuler-linux-gnu")
+                .expect("second call")
+                .expect("wrapper path");
         assert_eq!(wrapper_again, wrapper);
 
         // Execute the wrapper against a fake `clang` in PATH to verify exact arg rewriting.
@@ -705,8 +703,9 @@ echo "second line ignored"
         let start = Instant::now();
         let mut sleep_cmd = Command::new("sh");
         sleep_cmd.args(["-c", "sleep 30"]);
-        let err = run_command_with_timeout(&mut sleep_cmd, Duration::from_millis(150), "sleep test")
-            .expect_err("sleep must time out");
+        let err =
+            run_command_with_timeout(&mut sleep_cmd, Duration::from_millis(150), "sleep test")
+                .expect_err("sleep must time out");
         let elapsed = start.elapsed();
         assert!(
             err.to_string().contains("timed out"),
@@ -862,8 +861,7 @@ echo "second line ignored"
         let tmp = TempDir::new().expect("tempdir");
         let rt_obj = tmp.path().join("dir with spaces/bs_sancov_rt.o");
         let wrapper = tmp.path().join("bloodsmith-sancov-cc");
-        let script =
-            render_sancov_wrapper_script(&rt_obj, Some("x86_64-openEuler-linux-gnu"));
+        let script = render_sancov_wrapper_script(&rt_obj, Some("x86_64-openEuler-linux-gnu"));
         write_executable_script(&wrapper, &script);
 
         let fake_bin_dir = tmp.path().join("fake-bin");
@@ -903,7 +901,10 @@ done
             "-M",
             "-MM",
         ] {
-            assert_eq!(run_wrapper(&[flag, "foo.ll"]), format!("[{flag}]\n[foo.ll]\n"));
+            assert_eq!(
+                run_wrapper(&[flag, "foo.ll"]),
+                format!("[{flag}]\n[foo.ll]\n")
+            );
         }
 
         // 2) `-c` with `*.ll` or `*.bc` injects `-fsanitize-coverage=trace-pc-guard` before args.
@@ -1028,7 +1029,10 @@ chmod 755 "$out_bin"
         let non_cov = build_dev_toolchain(&opts).expect("build non-cov toolchain");
         assert_eq!(non_cov.profile, "release-opt2-lto-off");
         assert_eq!(non_cov.cov_compiler_bin, None);
-        assert_eq!(non_cov.compiler_bin, cache_root.join(head_short).join("blood"));
+        assert_eq!(
+            non_cov.compiler_bin,
+            cache_root.join(head_short).join("blood")
+        );
         assert!(cache_root.join("latest.json").is_file());
         assert!(!cache_root.join("latest-cov.json").exists());
 
@@ -1089,10 +1093,7 @@ chmod 755 "$out_bin"
         opts.force_rebuild = true;
         let non_cov_rebuilt = build_dev_toolchain(&opts).expect("rebuilt non-cov toolchain");
         assert_eq!(non_cov_rebuilt.profile, "release-opt2-lto-off");
-        assert_eq!(
-            non_cov_rebuilt.cov_compiler_bin,
-            Some(expected_cov_bin)
-        );
+        assert_eq!(non_cov_rebuilt.cov_compiler_bin, Some(expected_cov_bin));
     }
 
     #[test]
@@ -1234,7 +1235,11 @@ int main(int argc, char **argv) {
 
         let parse_bscov = |path: &Path| -> (u32, u32, Vec<u8>) {
             let bytes = fs::read(path).expect("read coverage file");
-            assert!(bytes.len() >= 16, "coverage file too short: {}", bytes.len());
+            assert!(
+                bytes.len() >= 16,
+                "coverage file too short: {}",
+                bytes.len()
+            );
             assert_eq!(&bytes[..8], COV_MAGIC);
             let total_edges = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes"));
             let hit_count = u32::from_le_bytes(bytes[12..16].try_into().expect("4 bytes"));
@@ -1244,7 +1249,11 @@ int main(int argc, char **argv) {
             assert!(total_edges > 0, "expected total_edges > 0");
             assert!(hit_count > 0, "expected hit_count > 0");
             assert!(hit_count <= total_edges, "hit_count exceeded total_edges");
-            assert_eq!(bitset[0] & 1, 0, "bit 0 must remain unset (1-based edge IDs)");
+            assert_eq!(
+                bitset[0] & 1,
+                0,
+                "bit 0 must remain unset (1-based edge IDs)"
+            );
             let popcount: u32 = bitset.iter().map(|b| b.count_ones()).sum();
             assert_eq!(popcount, hit_count, "bitset popcount must equal hit_count");
             (total_edges, hit_count, bitset)
@@ -1252,7 +1261,10 @@ int main(int argc, char **argv) {
 
         let (edges0, hits0, bits0) = parse_bscov(&cov0_path);
         let (edges1, hits1, bits1) = parse_bscov(&cov1_path);
-        assert_eq!(edges0, edges1, "same binary must report identical total_edges");
+        assert_eq!(
+            edges0, edges1,
+            "same binary must report identical total_edges"
+        );
         assert!(hits0 < edges0, "0-arg run should not cover every branch");
         assert!(hits1 < edges1, "1-arg run should not cover every branch");
         assert_ne!(

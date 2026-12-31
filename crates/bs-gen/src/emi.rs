@@ -489,7 +489,9 @@ fn mutate_stmt(
             } else {
                 None
             };
-            mutate_block(then_blk, live_ints, hits, next_slot, next_tmp, rng, stats, false);
+            mutate_block(
+                then_blk, live_ints, hits, next_slot, next_tmp, rng, stats, false,
+            );
             if let Some(ref mut eb) = else_blk {
                 mutate_block(eb, live_ints, hits, next_slot, next_tmp, rng, stats, false);
             }
@@ -519,20 +521,26 @@ fn mutate_stmt(
         }
         Stmt::While { cond, body, .. } => {
             mutate_expr(cond, live_ints, hits, next_slot, next_tmp, rng, stats);
-            mutate_block(body, live_ints, hits, next_slot, next_tmp, rng, stats, false);
+            mutate_block(
+                body, live_ints, hits, next_slot, next_tmp, rng, stats, false,
+            );
         }
         Stmt::ForRange {
             start, end, body, ..
         } => {
             mutate_expr(start, live_ints, hits, next_slot, next_tmp, rng, stats);
             mutate_expr(end, live_ints, hits, next_slot, next_tmp, rng, stats);
-            mutate_block(body, live_ints, hits, next_slot, next_tmp, rng, stats, false);
+            mutate_block(
+                body, live_ints, hits, next_slot, next_tmp, rng, stats, false,
+            );
         }
         Stmt::Loop { inits, body } => {
             for (_, _, e) in inits {
                 mutate_expr(e, live_ints, hits, next_slot, next_tmp, rng, stats);
             }
-            mutate_block(body, live_ints, hits, next_slot, next_tmp, rng, stats, false);
+            mutate_block(
+                body, live_ints, hits, next_slot, next_tmp, rng, stats, false,
+            );
         }
         Stmt::Match { scrutinee, arms } => {
             mutate_expr(scrutinee, live_ints, hits, next_slot, next_tmp, rng, stats);
@@ -540,13 +548,22 @@ fn mutate_stmt(
                 if let Some(ref mut g) = a.guard {
                     mutate_expr(g, live_ints, hits, next_slot, next_tmp, rng, stats);
                 }
-                mutate_block(&mut a.body, live_ints, hits, next_slot, next_tmp, rng, stats, false);
+                mutate_block(
+                    &mut a.body,
+                    live_ints,
+                    hits,
+                    next_slot,
+                    next_tmp,
+                    rng,
+                    stats,
+                    false,
+                );
             }
         }
-        Stmt::Defer { body }
-        | Stmt::ErrDefer { body }
-        | Stmt::Scope { body, .. } => {
-            mutate_block(body, live_ints, hits, next_slot, next_tmp, rng, stats, false);
+        Stmt::Defer { body } | Stmt::ErrDefer { body } | Stmt::Scope { body, .. } => {
+            mutate_block(
+                body, live_ints, hits, next_slot, next_tmp, rng, stats, false,
+            );
         }
         Stmt::Provide { body, .. } => {
             mutate_block(body, live_ints, hits, next_slot, next_tmp, rng, stats, true);
@@ -588,13 +605,29 @@ fn mutate_expr(
         | Expr::AssocCall { args, .. }
         | Expr::BuiltinCall { args, .. } => {
             for a in args {
-                mutate_expr(&mut a.expr, live_ints, hits, next_slot, next_tmp, rng, stats);
+                mutate_expr(
+                    &mut a.expr,
+                    live_ints,
+                    hits,
+                    next_slot,
+                    next_tmp,
+                    rng,
+                    stats,
+                );
             }
         }
         Expr::MethodCall { receiver, args, .. } => {
             mutate_expr(receiver, live_ints, hits, next_slot, next_tmp, rng, stats);
             for a in args {
-                mutate_expr(&mut a.expr, live_ints, hits, next_slot, next_tmp, rng, stats);
+                mutate_expr(
+                    &mut a.expr,
+                    live_ints,
+                    hits,
+                    next_slot,
+                    next_tmp,
+                    rng,
+                    stats,
+                );
             }
         }
         Expr::Unary(_, inner)
@@ -654,9 +687,20 @@ fn mutate_expr(
             try_blk,
             catch_arms,
         } => {
-            mutate_block(try_blk, live_ints, hits, next_slot, next_tmp, rng, stats, false);
+            mutate_block(
+                try_blk, live_ints, hits, next_slot, next_tmp, rng, stats, false,
+            );
             for a in catch_arms {
-                mutate_block(&mut a.body, live_ints, hits, next_slot, next_tmp, rng, stats, false);
+                mutate_block(
+                    &mut a.body,
+                    live_ints,
+                    hits,
+                    next_slot,
+                    next_tmp,
+                    rng,
+                    stats,
+                    false,
+                );
             }
         }
         Expr::StrSliceView { base, lo, hi } => {
@@ -664,7 +708,11 @@ fn mutate_expr(
             mutate_expr(lo, live_ints, hits, next_slot, next_tmp, rng, stats);
             mutate_expr(hi, live_ints, hits, next_slot, next_tmp, rng, stats);
         }
-        Expr::Lit(_) | Expr::Place(_) | Expr::OptionNone(_) | Expr::ConstRef(_) | Expr::MovePlace(_) => {}
+        Expr::Lit(_)
+        | Expr::Place(_)
+        | Expr::OptionNone(_)
+        | Expr::ConstRef(_)
+        | Expr::MovePlace(_) => {}
     }
 }
 
@@ -976,7 +1024,10 @@ fn collect_expr_callees(e: &Expr, out: &mut BTreeSet<String>) {
                 collect_expr_callees(v, out);
             }
         }
-        Expr::TupleLit(xs) | Expr::ArrayLit(xs) | Expr::VecLit { elems: xs, .. } | Expr::All(xs) => {
+        Expr::TupleLit(xs)
+        | Expr::ArrayLit(xs)
+        | Expr::VecLit { elems: xs, .. }
+        | Expr::All(xs) => {
             for x in xs {
                 collect_expr_callees(x, out);
             }
@@ -1009,7 +1060,11 @@ fn collect_expr_callees(e: &Expr, out: &mut BTreeSet<String>) {
             collect_expr_callees(lo, out);
             collect_expr_callees(hi, out);
         }
-        Expr::Lit(_) | Expr::Place(_) | Expr::OptionNone(_) | Expr::ConstRef(_) | Expr::MovePlace(_) => {}
+        Expr::Lit(_)
+        | Expr::Place(_)
+        | Expr::OptionNone(_)
+        | Expr::ConstRef(_)
+        | Expr::MovePlace(_) => {}
     }
 }
 
@@ -1094,7 +1149,9 @@ fn collect_isolated_stmt(st: &Stmt, out: &mut BTreeSet<String>) {
 fn collect_isolated_expr(e: &Expr, out: &mut BTreeSet<String>) {
     match e {
         Expr::Fork(b) | Expr::Closure { body: b, .. } => collect_block_callees(b, out),
-        Expr::BlockExpr(b) | Expr::ScopeExpr { body: b, .. } | Expr::ProvideExpr { body: b, .. } => {
+        Expr::BlockExpr(b)
+        | Expr::ScopeExpr { body: b, .. }
+        | Expr::ProvideExpr { body: b, .. } => {
             collect_isolated_region_callees(b, out);
         }
         Expr::TryCatch {
@@ -1148,7 +1205,10 @@ fn collect_isolated_expr(e: &Expr, out: &mut BTreeSet<String>) {
                 collect_isolated_expr(v, out);
             }
         }
-        Expr::TupleLit(xs) | Expr::ArrayLit(xs) | Expr::VecLit { elems: xs, .. } | Expr::All(xs) => {
+        Expr::TupleLit(xs)
+        | Expr::ArrayLit(xs)
+        | Expr::VecLit { elems: xs, .. }
+        | Expr::All(xs) => {
             for x in xs {
                 collect_isolated_expr(x, out);
             }
@@ -1167,7 +1227,11 @@ fn collect_isolated_expr(e: &Expr, out: &mut BTreeSet<String>) {
             collect_isolated_expr(lo, out);
             collect_isolated_expr(hi, out);
         }
-        Expr::Lit(_) | Expr::Place(_) | Expr::OptionNone(_) | Expr::ConstRef(_) | Expr::MovePlace(_) => {}
+        Expr::Lit(_)
+        | Expr::Place(_)
+        | Expr::OptionNone(_)
+        | Expr::ConstRef(_)
+        | Expr::MovePlace(_) => {}
     }
 }
 
@@ -1197,7 +1261,10 @@ mod tests {
         let with_slots = (1..=10)
             .filter(|&s| instrument_for_emi_probe(&synthesize_program(SynthProfile::Full, s)).1 > 0)
             .count();
-        assert!(with_slots >= 8, "expected >= 8/10 seeds to have EMI slots, got {with_slots}");
+        assert!(
+            with_slots >= 8,
+            "expected >= 8/10 seeds to have EMI slots, got {with_slots}"
+        );
     }
 
     #[test]
@@ -1237,7 +1304,9 @@ mod tests {
                     let trimmed = line.trim();
                     if let Some(rest) = trimmed.strip_prefix("let ") {
                         if let Some(name) = rest.split(':').next().map(str::trim) {
-                            if name.starts_with('v') && name[1..].chars().all(|c| c.is_ascii_digit()) {
+                            if name.starts_with('v')
+                                && name[1..].chars().all(|c| c.is_ascii_digit())
+                            {
                                 let decl_pos = entry_src.find(trimmed).unwrap();
                                 let prefix = &entry_src[..decl_pos];
                                 let pat = format!("({name},");

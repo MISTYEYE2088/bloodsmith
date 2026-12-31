@@ -22,9 +22,7 @@ struct PipeCapture {
     bytes: Vec<u8>,
 }
 
-fn spawn_pipe_reader<R: Read + Send + 'static>(
-    mut reader: R,
-) -> mpsc::Receiver<PipeCapture> {
+fn spawn_pipe_reader<R: Read + Send + 'static>(mut reader: R) -> mpsc::Receiver<PipeCapture> {
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || {
         let mut buf = Vec::new();
@@ -52,8 +50,25 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
     rx
 }
 
-/// Runs `cmd` with stdin detached, concurrently drains stdout/stderr into bounded
-/// buffers, and enforces `timeout`.
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGKILL: i32 = 9;
+    if let Ok(pgid) = i32::try_from(pid) {
+        if pgid > 0 {
+            // SAFETY: sends SIGKILL to the dedicated process group (-pgid) created via
+            // `CommandExt::process_group(0)` so compiler/linker descendants cannot leak.
+            unsafe {
+                let _ = kill(-pgid, SIGKILL);
+            }
+        }
+    }
+}
+
+/// Runs `cmd` with stdin detached, isolates it in its own POSIX process group,
+/// concurrently drains stdout/stderr into bounded buffers, and enforces `timeout`.
 pub(crate) fn run_command_with_timeout(
     cmd: &mut Command,
     timeout: Duration,
@@ -62,6 +77,11 @@ pub(crate) fn run_command_with_timeout(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
 
     // Retry transient Linux ETXTBSY (os error 26) caused when a concurrent thread forks while
     // another thread just closed a freshly written executable wrapper or test script.
@@ -79,21 +99,15 @@ pub(crate) fn run_command_with_timeout(
                     thread::sleep(Duration::from_millis(10 * u64::from(attempt)));
                 }
                 Err(err) => {
-                    return Err(err)
-                        .with_context(|| format!("failed to spawn command ({label})"));
+                    return Err(err).with_context(|| format!("failed to spawn command ({label})"));
                 }
             }
         }
     };
 
-    let stdout_rx = child
-        .stdout
-        .take()
-        .map(spawn_pipe_reader);
-    let stderr_rx = child
-        .stderr
-        .take()
-        .map(spawn_pipe_reader);
+    let pid = child.id();
+    let stdout_rx = child.stdout.take().map(spawn_pipe_reader);
+    let stderr_rx = child.stderr.take().map(spawn_pipe_reader);
 
     let deadline = Instant::now() + timeout;
     let mut poll_sleep = Duration::from_millis(5);
@@ -118,6 +132,8 @@ pub(crate) fn run_command_with_timeout(
             Ok(None) => {
                 let now = Instant::now();
                 if now >= deadline {
+                    #[cfg(unix)]
+                    kill_process_group(pid);
                     let _ = child.kill();
                     let _ = child.wait();
                     let stderr = stderr_rx
@@ -126,7 +142,10 @@ pub(crate) fn run_command_with_timeout(
                         .unwrap_or_default();
                     let tail = format_tail(&stderr);
                     if tail.is_empty() {
-                        bail!("command timed out after {:.1}s ({label})", timeout.as_secs_f64());
+                        bail!(
+                            "command timed out after {:.1}s ({label})",
+                            timeout.as_secs_f64()
+                        );
                     } else {
                         bail!(
                             "command timed out after {:.1}s ({label}); stderr tail:\n{tail}",
@@ -139,6 +158,8 @@ pub(crate) fn run_command_with_timeout(
                 poll_sleep = (poll_sleep * 2).min(Duration::from_millis(50));
             }
             Err(err) => {
+                #[cfg(unix)]
+                kill_process_group(pid);
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(err).with_context(|| format!("failed waiting on command ({label})"));

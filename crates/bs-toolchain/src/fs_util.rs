@@ -128,10 +128,7 @@ pub(crate) fn atomic_write_file(path: &Path, bytes: &[u8], unix_mode: Option<u32
     fs::create_dir_all(parent)
         .with_context(|| format!("failed to create parent directory {}", parent.display()))?;
 
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let pid = std::process::id();
 
     let mut tmp_path = None;
@@ -158,7 +155,8 @@ pub(crate) fn atomic_write_file(path: &Path, bytes: &[u8], unix_mode: Option<u32
         }
     }
 
-    let tmp_path = tmp_path.context("failed to allocate unique temporary filename after 64 attempts")?;
+    let tmp_path =
+        tmp_path.context("failed to allocate unique temporary filename after 64 attempts")?;
     let mut file = tmp_file.context("missing temporary file handle")?;
 
     let write_result = (|| -> Result<()> {
@@ -209,8 +207,7 @@ pub(crate) fn remove_dir_all_writable(dir: &Path) -> Result<()> {
     }
     #[cfg(unix)]
     make_tree_owner_writable(dir);
-    fs::remove_dir_all(dir)
-        .with_context(|| format!("failed to remove directory {}", dir.display()))
+    fs::remove_dir_all(dir).with_context(|| format!("failed to remove directory {}", dir.display()))
 }
 
 #[cfg(unix)]

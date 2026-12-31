@@ -21,10 +21,11 @@ fn find_blood() -> Option<PathBuf> {
 }
 
 #[test]
+#[ignore = "requires live Blood compiler (set BLOOD_BIN or install ~/.blood/bin/blood); run with -- --ignored"]
 fn safe_math_prelude_compiles_and_is_trap_free_on_extremes() {
-    let Some(blood) = find_blood() else {
-        return;
-    };
+    let blood = find_blood().expect(
+        "live Blood compiler not found; set BLOOD_BIN or install ~/.blood/bin/blood before running --ignored tests",
+    );
     let tmp = std::env::temp_dir().join(format!("bs_ast_prelude_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let src_dir = tmp.join("src");

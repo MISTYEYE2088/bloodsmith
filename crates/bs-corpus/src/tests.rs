@@ -232,15 +232,31 @@ fn load_corpus_dedup_skip_and_limits() {
     fs::write(root.join("comment_only.blood"), empty_comment).unwrap();
     fs::write(root.join("package.blood"), "Package { name: \"x\" }\n").unwrap();
     fs::write(root.join("workspace.blood"), "Workspace { members: [] }\n").unwrap();
-    fs::write(root.join("oversized.blood"), format!("pub fn big() -> u64 {{ {} }}", "1".repeat(400))).unwrap();
+    fs::write(
+        root.join("oversized.blood"),
+        format!("pub fn big() -> u64 {{ {} }}", "1".repeat(400)),
+    )
+    .unwrap();
 
     fs::create_dir_all(root.join(".git")).unwrap();
-    fs::write(root.join(".git/ignored.blood"), "pub fn g() -> u64 { 0u64 }\n").unwrap();
+    fs::write(
+        root.join(".git/ignored.blood"),
+        "pub fn g() -> u64 { 0u64 }\n",
+    )
+    .unwrap();
     fs::create_dir_all(root.join("target")).unwrap();
-    fs::write(root.join("target/ignored.blood"), "pub fn t() -> u64 { 0u64 }\n").unwrap();
+    fs::write(
+        root.join("target/ignored.blood"),
+        "pub fn t() -> u64 { 0u64 }\n",
+    )
+    .unwrap();
 
     let (seeds, donors) = load_corpus(&[root.to_path_buf()], 0, 256).expect("load_corpus");
-    assert_eq!(seeds.len(), 3, "should keep a, b, c and skip dup/manifests/ignored/broken/big");
+    assert_eq!(
+        seeds.len(),
+        3,
+        "should keep a, b, c and skip dup/manifests/ignored/broken/big"
+    );
     assert_eq!(seeds[0].name, "a");
     assert_eq!(seeds[1].name, "b");
     assert_eq!(seeds[2].name, "c");
@@ -257,11 +273,17 @@ fn load_corpus_dedup_skip_and_limits() {
 }
 
 #[test]
+#[ignore = "requires local Blood checkout at BLOOD_REPO or /root/projects/blood; run with -- --ignored"]
 fn load_live_blood_examples_corpus() {
-    let examples_dir = PathBuf::from("/root/projects/blood/examples");
-    if !examples_dir.is_dir() {
-        return;
-    }
+    let repo = std::env::var("BLOOD_REPO")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/root/projects/blood"));
+    let examples_dir = repo.join("examples");
+    assert!(
+        examples_dir.is_dir(),
+        "expected live Blood examples directory at {} (set BLOOD_REPO to override)",
+        examples_dir.display()
+    );
 
     let (seeds, donors) =
         load_corpus(&[examples_dir], 0, 512 * 1024).expect("load live blood examples");
@@ -289,7 +311,10 @@ fn load_live_blood_examples_corpus() {
     // Smoke-mutate a real corpus seed with the live donor pool.
     let out = mutate_blood_ast(&seeds[0].source, &donors, 42, 3).expect("mutate live seed");
     assert!(out.valid_cst, "mutated live seed must preserve valid CST");
-    assert!(!out.ops.is_empty(), "expected at least one applied CST mutation");
+    assert!(
+        !out.ops.is_empty(),
+        "expected at least one applied CST mutation"
+    );
 
     let total_items: usize = seeds.iter().map(|s| s.item_count).sum();
     let test_files = seeds.iter().filter(|s| s.has_test).count();
@@ -329,15 +354,23 @@ fn donor_pool_deduplicates_and_picks_deterministically() {
 #[test]
 fn mutator_splice_same_kind_expr_and_stmt() {
     let donors = seeded_donors();
-    let expr_mut =
-        mutate_blood_ast_op(RICH_BLOOD_PROGRAM, &donors, AstMutOp::SpliceSameKindExpr, 11)
-            .expect("SpliceSameKindExpr should succeed");
+    let expr_mut = mutate_blood_ast_op(
+        RICH_BLOOD_PROGRAM,
+        &donors,
+        AstMutOp::SpliceSameKindExpr,
+        11,
+    )
+    .expect("SpliceSameKindExpr should succeed");
     assert_ne!(expr_mut, RICH_BLOOD_PROGRAM);
     assert!(!ParsedBlood::parse(&expr_mut).unwrap().has_error());
 
-    let stmt_mut =
-        mutate_blood_ast_op(RICH_BLOOD_PROGRAM, &donors, AstMutOp::SpliceSameKindStmt, 12)
-            .expect("SpliceSameKindStmt should succeed");
+    let stmt_mut = mutate_blood_ast_op(
+        RICH_BLOOD_PROGRAM,
+        &donors,
+        AstMutOp::SpliceSameKindStmt,
+        12,
+    )
+    .expect("SpliceSameKindStmt should succeed");
     assert_ne!(stmt_mut, RICH_BLOOD_PROGRAM);
     assert!(!ParsedBlood::parse(&stmt_mut).unwrap().has_error());
 }
@@ -353,8 +386,9 @@ fn mutator_swap_binary_op_all_families() {
     ];
 
     for (idx, src) in samples.iter().enumerate() {
-        let mutated = mutate_blood_ast_op(src, &empty_donors, AstMutOp::SwapBinaryOp, idx as u64 + 1)
-            .expect("SwapBinaryOp should mutate every operator family");
+        let mutated =
+            mutate_blood_ast_op(src, &empty_donors, AstMutOp::SwapBinaryOp, idx as u64 + 1)
+                .expect("SwapBinaryOp should mutate every operator family");
         assert_ne!(&mutated, src);
         assert!(!ParsedBlood::parse(&mutated).unwrap().has_error());
     }
@@ -397,9 +431,8 @@ fn mutator_toggle_defer_errdefer_flip_and_inject() {
 
     // Inject into a function without any existing defer_statement.
     let no_defer = "pub fn f(x: u64) -> u64 {\n    x + 1u64\n}\n";
-    let injected =
-        mutate_blood_ast_op(no_defer, &empty_donors, AstMutOp::ToggleDeferErrdefer, 5)
-            .expect("should inject defer/errdefer");
+    let injected = mutate_blood_ast_op(no_defer, &empty_donors, AstMutOp::ToggleDeferErrdefer, 5)
+        .expect("should inject defer/errdefer");
     assert!(injected.contains("defer {") || injected.contains("errdefer {"));
     assert!(!ParsedBlood::parse(&injected).unwrap().has_error());
 
@@ -407,8 +440,13 @@ fn mutator_toggle_defer_errdefer_flip_and_inject() {
     let with_defer = "pub fn f(x: u64) -> u64 {\n    defer { let a: u64 = 1u64 }\n    x\n}\n";
     let mut flipped = false;
     for seed in 0..16 {
-        let out = mutate_blood_ast_op(with_defer, &empty_donors, AstMutOp::ToggleDeferErrdefer, seed)
-            .expect("toggle defer");
+        let out = mutate_blood_ast_op(
+            with_defer,
+            &empty_donors,
+            AstMutOp::ToggleDeferErrdefer,
+            seed,
+        )
+        .expect("toggle defer");
         assert!(!ParsedBlood::parse(&out).unwrap().has_error());
         if out.contains("errdefer { let a: u64 = 1u64 }") {
             flipped = true;
@@ -463,8 +501,9 @@ fn mutator_block_stmts_and_match_arms() {
 }
 "#;
     for seed in 0..6 {
-        let mutated = mutate_blood_ast_op(match_src, &empty_donors, AstMutOp::MutateMatchArms, seed)
-            .expect("MutateMatchArms should succeed");
+        let mutated =
+            mutate_blood_ast_op(match_src, &empty_donors, AstMutOp::MutateMatchArms, seed)
+                .expect("MutateMatchArms should succeed");
         assert_ne!(mutated, match_src);
         assert!(!ParsedBlood::parse(&mutated).unwrap().has_error());
     }
@@ -474,18 +513,21 @@ fn mutator_block_stmts_and_match_arms() {
 fn mutator_attributes_and_qualifiers() {
     let empty_donors = DonorPool::new();
 
-    let attr_src = "@inline\npub struct Pair {\n    a: u64,\n}\npub fn run(x: u64) -> u64 {\n    x\n}\n";
+    let attr_src =
+        "@inline\npub struct Pair {\n    a: u64,\n}\npub fn run(x: u64) -> u64 {\n    x\n}\n";
     for seed in 0..6 {
-        let mutated = mutate_blood_ast_op(attr_src, &empty_donors, AstMutOp::MutateAttributes, seed)
-            .expect("MutateAttributes should succeed");
+        let mutated =
+            mutate_blood_ast_op(attr_src, &empty_donors, AstMutOp::MutateAttributes, seed)
+                .expect("MutateAttributes should succeed");
         assert_ne!(mutated, attr_src);
         assert!(!ParsedBlood::parse(&mutated).unwrap().has_error());
     }
 
     let qual_src = "pub fn call_it(x: u64, mut y: u64) -> u64 {\n    helper(x, move y)\n}\n";
     for seed in 0..6 {
-        let mutated = mutate_blood_ast_op(qual_src, &empty_donors, AstMutOp::MutateQualifiers, seed)
-            .expect("MutateQualifiers should succeed");
+        let mutated =
+            mutate_blood_ast_op(qual_src, &empty_donors, AstMutOp::MutateQualifiers, seed)
+                .expect("MutateQualifiers should succeed");
         assert_ne!(mutated, qual_src);
         assert!(!ParsedBlood::parse(&mutated).unwrap().has_error());
     }
@@ -496,13 +538,8 @@ fn mutator_early_exit_and_graft_top_level_item() {
     let donors = seeded_donors();
 
     let loop_src = "pub fn spin(n: u64) -> u64 {\n    while n > 0u64 {\n        assert n > 0u64\n    }\n    n\n}\n";
-    let exited = mutate_blood_ast_op(
-        loop_src,
-        &donors,
-        AstMutOp::InjectEarlyExitInDeferOrLoop,
-        9,
-    )
-    .expect("InjectEarlyExitInDeferOrLoop should succeed");
+    let exited = mutate_blood_ast_op(loop_src, &donors, AstMutOp::InjectEarlyExitInDeferOrLoop, 9)
+        .expect("InjectEarlyExitInDeferOrLoop should succeed");
     assert!(exited.contains("if false"));
     assert!(!ParsedBlood::parse(&exited).unwrap().has_error());
 
@@ -623,10 +660,9 @@ pub fn unused_three(c: u64) -> u64 {
     );
     assert!(!ParsedBlood::parse(big_program).unwrap().has_error());
 
-    let (reduced, stats) = reduce_blood_cst(big_program, 250, |src| {
-        Ok(src.contains("sentinel_bug_999"))
-    })
-    .expect("reduce_blood_cst should succeed");
+    let (reduced, stats) =
+        reduce_blood_cst(big_program, 250, |src| Ok(src.contains("sentinel_bug_999")))
+            .expect("reduce_blood_cst should succeed");
 
     assert!(
         reduced.contains("sentinel_bug_999"),
@@ -673,8 +709,7 @@ fn reduce_blood_cst_respects_budget_and_simplifies_binary_expr() {
     assert!(small_stats.oracle_calls <= 2);
 
     // Simplifies binary_expr down to keep only the `42u64` branch.
-    let (simplified, simp_stats) =
-        reduce_blood_cst(src, 100, |s| Ok(s.contains("42u64"))).unwrap();
+    let (simplified, simp_stats) = reduce_blood_cst(src, 100, |s| Ok(s.contains("42u64"))).unwrap();
     assert!(simplified.contains("42u64"));
     assert!(!simplified.contains("99u64"));
     assert!(!ParsedBlood::parse(&simplified).unwrap().has_error());
@@ -704,7 +739,10 @@ fn mutator_wrap_expr_covers_all_three_numeric_wrappers() {
 
     assert!(saw_block, "expected block wrapper across seeds");
     assert!(saw_if_true, "expected `if true` wrapper across seeds");
-    assert!(saw_black_box, "expected `std.u64.black_box` wrapper across seeds");
+    assert!(
+        saw_black_box,
+        "expected `std.u64.black_box` wrapper across seeds"
+    );
 }
 
 #[test]
@@ -732,8 +770,8 @@ pub fn drop_me(y: u64) -> u64 {
     let mutated = mutate_blood_ast(unicode_src, &donors, 77, 3).expect("mutate utf8");
     assert!(mutated.valid_cst);
 
-    let (reduced, stats) = reduce_blood_cst(unicode_src, 100, |s| Ok(s.contains("marker_utf8")))
-        .expect("reduce utf8");
+    let (reduced, stats) =
+        reduce_blood_cst(unicode_src, 100, |s| Ok(s.contains("marker_utf8"))).expect("reduce utf8");
     assert!(reduced.contains("marker_utf8"));
     assert!(!reduced.contains("drop_me"));
     assert!(!ParsedBlood::parse(&reduced).unwrap().has_error());

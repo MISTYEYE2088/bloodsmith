@@ -68,19 +68,38 @@ pub fn generate_soundness_case(seed: u64) -> CaseUnit {
     ));
     stmts.push("let vs: Vec<str> = [bs_heap_str(10u64), bs_heap_str(20u64), bs_heap_str(30u64), bs_heap_str(40u64)]".to_string());
     stmts.push("let ns: Vec<u64> = [11u64, 22u64, 33u64, 44u64, 55u64, 66u64]".to_string());
-    stmts.push("let pair: {TP}_Pair = {TP}_Pair { a: bs_heap_str(77u64), b: bs_heap_str(88u64) }".to_string());
+    stmts.push(
+        "let pair: {TP}_Pair = {TP}_Pair { a: bs_heap_str(77u64), b: bs_heap_str(88u64) }"
+            .to_string(),
+    );
     stmts.push(format!("let cond: bool = {}", rng.gen_bool(0.5)));
 
     match strategy {
-        Strategy::ViewLaundering => emit_view_laundering(&mut rng, 0, &mut decls, &mut stmts, &mut tags),
-        Strategy::DualFieldAliasing => emit_dual_field_aliasing(&mut rng, 0, &mut decls, &mut stmts, &mut tags),
-        Strategy::PartialMoveRefill => emit_partial_move_refill(&mut rng, 0, &mut decls, &mut stmts, &mut tags),
-        Strategy::DeferAndFailUnwind => emit_defer_fail_unwind(&mut rng, 0, &mut decls, &mut stmts, &mut tags),
+        Strategy::ViewLaundering => {
+            emit_view_laundering(&mut rng, 0, &mut decls, &mut stmts, &mut tags)
+        }
+        Strategy::DualFieldAliasing => {
+            emit_dual_field_aliasing(&mut rng, 0, &mut decls, &mut stmts, &mut tags)
+        }
+        Strategy::PartialMoveRefill => {
+            emit_partial_move_refill(&mut rng, 0, &mut decls, &mut stmts, &mut tags)
+        }
+        Strategy::DeferAndFailUnwind => {
+            emit_defer_fail_unwind(&mut rng, 0, &mut decls, &mut stmts, &mut tags)
+        }
         Strategy::ArenaEscape => emit_arena_escape(&mut rng, 0, &mut decls, &mut stmts, &mut tags),
-        Strategy::StatefulLayerBorrow => emit_stateful_layer_borrow(&mut rng, 0, &mut decls, &mut stmts, &mut tags),
-        Strategy::ContainerReborrowChurn => emit_container_reborrow_churn(&mut rng, 0, &mut decls, &mut stmts, &mut tags),
-        Strategy::InlineClosureAliasing => emit_inline_closure_aliasing(&mut rng, 0, &mut decls, &mut stmts, &mut tags),
-        Strategy::TraitAndClosureMatrix => emit_trait_closure_matrix(&mut rng, 0, &mut decls, &mut stmts, &mut tags),
+        Strategy::StatefulLayerBorrow => {
+            emit_stateful_layer_borrow(&mut rng, 0, &mut decls, &mut stmts, &mut tags)
+        }
+        Strategy::ContainerReborrowChurn => {
+            emit_container_reborrow_churn(&mut rng, 0, &mut decls, &mut stmts, &mut tags)
+        }
+        Strategy::InlineClosureAliasing => {
+            emit_inline_closure_aliasing(&mut rng, 0, &mut decls, &mut stmts, &mut tags)
+        }
+        Strategy::TraitAndClosureMatrix => {
+            emit_trait_closure_matrix(&mut rng, 0, &mut decls, &mut stmts, &mut tags)
+        }
         Strategy::RandomCompositional => unreachable!(),
     }
 
@@ -190,14 +209,22 @@ fn generate_compositional_own_case(rng: &mut ChaCha8Rng, seed: u64) -> CaseUnit 
 
     let mut stmts = Vec::new();
     stmts.push(format!("let acc: u64 = {}u64", rng.gen::<u64>() | 1));
-    stmts.push(format!("let s0: str = bs_heap_str({}u64)", rng.gen_range(1u64..500)));
-    stmts.push(format!("let s1: str = bs_heap_str({}u64)", rng.gen_range(501u64..1000)));
+    stmts.push(format!(
+        "let s0: str = bs_heap_str({}u64)",
+        rng.gen_range(1u64..500)
+    ));
+    stmts.push(format!(
+        "let s1: str = bs_heap_str({}u64)",
+        rng.gen_range(501u64..1000)
+    ));
     stmts.push("let vw: view str = s0[0u64..24u64]".to_string());
     stmts.push("let vb: {TP}_ViewBox = {TP}_ViewBox { v: s1[0u64..24u64], tag: 1u64 }".to_string());
     stmts.push("let ov: Option<view str> = .Some(s0[0u64..20u64])".to_string());
     stmts.push("let vs: Vec<str> = [bs_heap_str(10u64), bs_heap_str(20u64), bs_heap_str(30u64), bs_heap_str(40u64)]".to_string());
     stmts.push("let ns: Vec<u64> = [1u64, 2u64, 3u64, 4u64, 5u64, 6u64]".to_string());
-    stmts.push("let p: {TP}_Pair = {TP}_Pair { a: bs_heap_str(70u64), b: bs_heap_str(80u64) }".to_string());
+    stmts.push(
+        "let p: {TP}_Pair = {TP}_Pair { a: bs_heap_str(70u64), b: bs_heap_str(80u64) }".to_string(),
+    );
     stmts.push("let bx: Box<{TP}_Pair> = Box.new({TP}_Pair { a: bs_heap_str(90u64), b: bs_heap_str(91u64) })".to_string());
     stmts.push(format!("let c0: bool = {}", rng.gen_bool(0.5)));
     stmts.push(format!("let c1: bool = {}", rng.gen_bool(0.5)));
@@ -243,7 +270,9 @@ fn gen_aux_body(rng: &mut ChaCha8Rng, b1: &str, b2: &str, ret_ty: &str) -> Strin
                 "    let w: view str = a[0u64..20u64]\n    bs_mix(bs_hash_view(w), bs_hash_str(b))",
             ];
             if b1 == "mut " {
-                opts.push("    a = bs_heap_str(301u64)\n    bs_mix(bs_hash_str(a), bs_hash_str(b))");
+                opts.push(
+                    "    a = bs_heap_str(301u64)\n    bs_mix(bs_hash_str(a), bs_hash_str(b))",
+                );
                 opts.push("    a.push(\"-aux-mut-0123456789abcdef\")\n    bs_mix(bs_hash_str(a), bs_hash_str(b))");
             }
             if b2 == "move " {
@@ -264,20 +293,21 @@ fn gen_aux_body(rng: &mut ChaCha8Rng, b1: &str, b2: &str, ret_ty: &str) -> Strin
             }
             opts[rng.gen_range(0..opts.len())].to_string()
         }
-        "view str" => {
-            match (b1 != "move ", b2 != "move ") {
-                (true, true) => {
-                    if rng.gen_bool(0.5) {
-                        "    if a.len() >= b.len() { a[0u64..20u64] } else { b[0u64..20u64] }".to_string()
-                    } else {
-                        "    a[0u64..20u64]".to_string()
-                    }
+        "view str" => match (b1 != "move ", b2 != "move ") {
+            (true, true) => {
+                if rng.gen_bool(0.5) {
+                    "    if a.len() >= b.len() { a[0u64..20u64] } else { b[0u64..20u64] }"
+                        .to_string()
+                } else {
+                    "    a[0u64..20u64]".to_string()
                 }
-                (true, false) => "    a[0u64..20u64]".to_string(),
-                (false, true) => "    b[0u64..20u64]".to_string(),
-                (false, false) => "    let loc: str = bs_heap_str(444u64)\n    loc[0u64..20u64]".to_string(),
             }
-        }
+            (true, false) => "    a[0u64..20u64]".to_string(),
+            (false, true) => "    b[0u64..20u64]".to_string(),
+            (false, false) => {
+                "    let loc: str = bs_heap_str(444u64)\n    loc[0u64..20u64]".to_string()
+            }
+        },
         _ => {
             // `{TP}_ViewBox`
             if b1 != "move " {
@@ -797,9 +827,7 @@ fn emit_arena_escape(
             ));
         }
         _ => {
-            decls.push(format!(
-                "@inline fn {{FP}}_{p}_run(f: () -> ()) {{ f() }}"
-            ));
+            decls.push(format!("@inline fn {{FP}}_{p}_run(f: () -> ()) {{ f() }}"));
             stmts.push(format!(
                 "let {p}_saved: [u64] = ns.view_of()\n\
                  provide {{ std.mem.Arena }} {{\n\

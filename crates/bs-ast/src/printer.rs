@@ -91,7 +91,10 @@ impl<'a> Printer<'a> {
         } else {
             format!("<{}>", tr.type_params.join(", "))
         };
-        self.line(&format!("{vis}trait {}{}{tps} {{", self.type_prefix, tr.name));
+        self.line(&format!(
+            "{vis}trait {}{}{tps} {{",
+            self.type_prefix, tr.name
+        ));
         self.indent += 1;
         for m in &tr.methods {
             let ps: Vec<String> = m
@@ -103,7 +106,11 @@ impl<'a> Printer<'a> {
                         ParamMode::Mut => "mut ",
                         ParamMode::Move => "move ",
                     };
-                    format!("{md}{}: {}", p.name, p.ty.render(self.tt, &self.type_prefix))
+                    format!(
+                        "{md}{}: {}",
+                        p.name,
+                        p.ty.render(self.tt, &self.type_prefix)
+                    )
                 })
                 .collect();
             let ret_s = if m.ret_ty.is_unit() {
@@ -141,7 +148,11 @@ impl<'a> Printer<'a> {
                         ParamMode::Mut => "mut ",
                         ParamMode::Move => "move ",
                     };
-                    format!("{md}{}: {}", p.name, p.ty.render(self.tt, &self.type_prefix))
+                    format!(
+                        "{md}{}: {}",
+                        p.name,
+                        p.ty.render(self.tt, &self.type_prefix)
+                    )
                 })
                 .collect();
             let ret_s = if m.ret_ty.is_unit() {
@@ -185,7 +196,10 @@ impl<'a> Printer<'a> {
         } else {
             format!("<{}>", s.type_params.join(", "))
         };
-        self.line(&format!("{vis}struct {}{}{tps} {{", self.type_prefix, s.name));
+        self.line(&format!(
+            "{vis}struct {}{}{tps} {{",
+            self.type_prefix, s.name
+        ));
         self.indent += 1;
         for f in &s.fields {
             let fvis = if f.is_pub { "pub " } else { "" };
@@ -346,7 +360,10 @@ impl<'a> Printer<'a> {
             } else {
                 format!(" from {{ {} }}", f.return_origins.join(", "))
             };
-            format!(" -> {}{orig_s}", f.ret_ty.render(self.tt, &self.type_prefix))
+            format!(
+                " -> {}{orig_s}",
+                f.ret_ty.render(self.tt, &self.type_prefix)
+            )
         };
         let req_s = match &f.requires {
             Some(e) => format!(" requires {}", self.fmt_expr(e)),
@@ -947,7 +964,11 @@ impl<'a> Printer<'a> {
                         .iter()
                         .map(|(f, v)| format!("{f}: {}", self.fmt_expr(v)))
                         .collect();
-                    format!("{ename}<{}>.{variant} {{ {} }}", ts.join(", "), fs.join(", "))
+                    format!(
+                        "{ename}<{}>.{variant} {{ {} }}",
+                        ts.join(", "),
+                        fs.join(", ")
+                    )
                 }
             }
             Expr::TupleLit(elems) => {
@@ -1047,7 +1068,9 @@ impl<'a> Printer<'a> {
                     | PrimTy::U8
                     | PrimTy::U16
                     | PrimTy::U32
-                    | PrimTy::U64 => format!("std.{}.black_box({})", p.name(), self.fmt_expr(inner)),
+                    | PrimTy::U64 => {
+                        format!("std.{}.black_box({})", p.name(), self.fmt_expr(inner))
+                    }
                     _ => self.fmt_expr(inner),
                 };
                 m
@@ -1254,7 +1277,9 @@ impl Program {
                 ));
                 p.line("if h == 0u64 { 0u8 } else { 1u8 }");
             } else {
-                p.line(&format!("if {entry_name}() == 0u64 {{ 0u8 }} else {{ 1u8 }}"));
+                p.line(&format!(
+                    "if {entry_name}() == 0u64 {{ 0u8 }} else {{ 1u8 }}"
+                ));
             }
             p.indent -= 1;
             p.line("}");

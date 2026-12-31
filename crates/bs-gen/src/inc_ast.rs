@@ -17,26 +17,26 @@ use rand_chacha::ChaCha8Rng;
 #[derive(Debug, Clone)]
 struct IncPkgState {
     // ABI & layout axes
-    nested_err_wide: bool,     // Grows ErrPayload inside AppErr 8B -> 32B (sret boundary!) WITHOUT editing logic/main!
-    nested_err_align32: bool,  // Flips @align(32) on nested ErrPayload (types.blood only!)
-    err_extra_variant: bool,   // Adds/removes variant on AppErr
-    out_val_wide: bool,        // Grows plain non-error return struct OutVal 16B -> 40B (register -> sret!)
-    cfg_reordered: bool,       // Reorders fields of struct Cfg (types.blood only!)
-    cfg_repr_c: bool,          // Flips @repr(C) on struct Cfg
-    cfg_align32: bool,         // Flips @align(32) on struct Cfg
+    nested_err_wide: bool, // Grows ErrPayload inside AppErr 8B -> 32B (sret boundary!) WITHOUT editing logic/main!
+    nested_err_align32: bool, // Flips @align(32) on nested ErrPayload (types.blood only!)
+    err_extra_variant: bool, // Adds/removes variant on AppErr
+    out_val_wide: bool, // Grows plain non-error return struct OutVal 16B -> 40B (register -> sret!)
+    cfg_reordered: bool, // Reorders fields of struct Cfg (types.blood only!)
+    cfg_repr_c: bool,   // Flips @repr(C) on struct Cfg
+    cfg_align32: bool,  // Flips @align(32) on struct Cfg
     // Transitive defaults, consts, traits, services, contracts
-    default_const_val: u64,    // Edits `const DEF_WEIGHT` used as field default of `Cfg.weight`
-    base_const_k: u64,         // Edits `const BASE_K` referenced across helpers + logic
-    trait_default_delta: u64,  // Edits default method body of `trait Score` in types.blood
-    layer_base_bias: u64,      // Edits `Meter.Live.offset()` in types.blood
+    default_const_val: u64, // Edits `const DEF_WEIGHT` used as field default of `Cfg.weight`
+    base_const_k: u64,      // Edits `const BASE_K` referenced across helpers + logic
+    trait_default_delta: u64, // Edits default method body of `trait Score` in types.blood
+    layer_base_bias: u64,   // Edits `Meter.Live.offset()` in types.blood
     layer_wrap_delegate: bool, // Switches `Meter.Wrap.scale` between override and `..` delegation
     // Helper / relocation / attribute axes
-    helper_inline: bool,       // Flips `@inline` on cross-file helper
-    helper_wrap: bool,         // Flips `@overflow(wrap)` on cross-file helper
-    helper_delta: u64,         // Edits helper computation body
-    helper_requires: bool,     // Toggles `requires` contract on helper
-    mix_in_logic_file: bool,   // Relocates `compute_mix` between `helpers.blood` and `logic.blood`!
-    trigger_wide_err: bool,    // Toggles whether `AppErr.Nested` fail path is taken
+    helper_inline: bool,     // Flips `@inline` on cross-file helper
+    helper_wrap: bool,       // Flips `@overflow(wrap)` on cross-file helper
+    helper_delta: u64,       // Edits helper computation body
+    helper_requires: bool,   // Toggles `requires` contract on helper
+    mix_in_logic_file: bool, // Relocates `compute_mix` between `helpers.blood` and `logic.blood`!
+    trigger_wide_err: bool,  // Toggles whether `AppErr.Nested` fail path is taken
 }
 
 impl IncPkgState {
@@ -124,7 +124,10 @@ impl IncPkgState {
                  fn offset() -> u64 {{ Meter.offset().wrapping_add(7u64) }}\n\
              {wrap_scale}\
              }}\n",
-            self.default_const_val, self.base_const_k, self.trait_default_delta, self.layer_base_bias
+            self.default_const_val,
+            self.base_const_k,
+            self.trait_default_delta,
+            self.layer_base_bias
         );
 
         let mix_fn = "pub fn compute_mix(a: u64, b: u64) -> u64 {\n\
@@ -209,7 +212,7 @@ impl IncPkgState {
              test \"t_0\" {\n\
                  assert eval_all() == 0u64\n\
              }\n"
-            .to_string();
+        .to_string();
 
         vec![
             ("src/types.blood".to_string(), types_blood),
