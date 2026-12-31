@@ -122,6 +122,12 @@ nice -n 15 ./target/release/bloodsmith hunt-corpus \
 
 - [anomalyco/blood#12378](https://github.com/anomalyco/blood/issues/12378) — Mixed-case Linux vendor triple (`x86_64-openEuler-linux-gnu`) breaks `--asan`/`--ubsan`/`--tsan`/`--pgo=generate` and is rejected by `--target`
 - [anomalyco/blood#12600](https://github.com/anomalyco/blood/issues/12600) — `blood check` memory and time blow up as $O(D^2 \cdot E^2)$ for `defer`/`errdefer` with explicit `return`, `fail`, or `break` exits
+- [anomalyco/blood#13432](https://github.com/anomalyco/blood/issues/13432) — Self-referential struct or enum field default via `fn` or `const` fails `[check]` with self-contradictory `expected T, found T`
+- [anomalyco/blood#13433](https://github.com/anomalyco/blood/issues/13433) — Mutually recursive structs with a helper `fn` or `const` field default fail `[contract]` with misleading `unsupported_type`
+
+## Roadmap
+
+See [docs/ROADMAP_V5.md](docs/ROADMAP_V5.md) for the v5 plan (cross-declaration SCC graph synthesis, C-header/lint-fix/derive multi-stage oracles, stateful cross-function coupling, and high-edge-case corpus domains).
 
 ## Responsible Disclosure
 
