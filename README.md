@@ -125,6 +125,8 @@ nice -n 15 ./target/release/bloodsmith hunt-corpus \
 - [anomalyco/blood#13432](https://github.com/anomalyco/blood/issues/13432) — Self-referential struct or enum field default via `fn` or `const` fails `[check]` with self-contradictory `expected T, found T`
 - [anomalyco/blood#13433](https://github.com/anomalyco/blood/issues/13433) — Mutually recursive structs with a helper `fn` or `const` field default fail `[contract]` with misleading `unsupported_type`
 - [anomalyco/blood#13438](https://github.com/anomalyco/blood/issues/13438) — C FFI `sret` calls (`extern service` and `@indirect` callbacks returning `>16`-byte structs) emit LLVM 18's `writable` attribute, breaking builds with Clang 16/17
+- [anomalyco/blood#13501](https://github.com/anomalyco/blood/issues/13501) — `@derive(std.JsonSchema)` with `@std.Json(flatten: true)` silently compiles and exposes `priv` fields of structs from another package
+- [anomalyco/blood#13502](https://github.com/anomalyco/blood/issues/13502) — Guarded `match move` on a multi-payload enum fails `[access]` with `view_escapes`
 
 ## Roadmap
 
